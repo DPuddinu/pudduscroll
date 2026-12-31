@@ -13,7 +13,7 @@ pub(super) use super::chrome::{
 
 use super::{
     ACCENT, CROP_HANDLE_HIT, DEFAULT_EDITOR_ZOOM, EDITOR_ZOOM_SPEED, HAIRLINE, MAX_EDITOR_ZOOM,
-    MAX_GRID_CELLS, MIN_EDITOR_ZOOM, MIN_GRID_CELLS, OUTSIDE_FRAME_ALPHA, PANEL, PLUS_FILL,
+    MAX_GRID_CELLS, MIN_GRID_CELLS, OUTSIDE_FRAME_ALPHA, PANEL, PLUS_FILL,
 };
 
 pub(super) fn counted(count: usize, one: &str, many: &str) -> String {
@@ -727,7 +727,12 @@ pub(super) fn paint_loading(ui: &egui::Ui, screen: egui::Rect, clip: egui::Rect)
 }
 
 pub(super) fn next_editor_zoom(current: f32, scroll_y: f32) -> f32 {
-    (current * (scroll_y * EDITOR_ZOOM_SPEED).exp()).clamp(MIN_EDITOR_ZOOM, MAX_EDITOR_ZOOM)
+    let next = (current * (scroll_y * EDITOR_ZOOM_SPEED).exp()).min(MAX_EDITOR_ZOOM);
+    if next.is_finite() && next > 0.0 {
+        next
+    } else {
+        current
+    }
 }
 
 pub(super) fn zoom_strip_pan(
@@ -801,9 +806,7 @@ pub(super) fn fit_editor_zoom(bounds: egui::Rect, ratio: f32, count: usize) -> f
     let avail_w = (bounds.width() - pad).max(1.0);
     let strip_w_at_1 = fit_h * ratio * count.max(1) as f32;
     let zoom_w = avail_w / strip_w_at_1.max(1.0);
-    zoom_w
-        .min(DEFAULT_EDITOR_ZOOM)
-        .clamp(MIN_EDITOR_ZOOM, MAX_EDITOR_ZOOM)
+    zoom_w.min(DEFAULT_EDITOR_ZOOM)
 }
 
 pub(super) fn screen_to_norm(strip: egui::Rect, count: usize, pos: egui::Pos2) -> (f32, f32) {
@@ -880,10 +883,32 @@ pub(super) fn cursor_for(handle: Handle) -> egui::CursorIcon {
 mod tests {
     use eframe::egui;
 
-    use super::{editor_strip_size, frame_outline_bands, zoom_strip_pan};
+    use super::{
+        editor_strip_size, fit_editor_zoom, frame_outline_bands, next_editor_zoom, zoom_strip_pan,
+    };
 
     fn strip() -> egui::Rect {
         egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 400.0))
+    }
+
+    #[test]
+    fn editor_zoom_out_has_no_floor_and_fits_wide_strips() {
+        let zoomed_out = next_editor_zoom(0.25, -500.0);
+        assert!(zoomed_out > 0.0 && zoomed_out < 0.05);
+
+        let tiny = next_editor_zoom(zoomed_out, -2000.0);
+        assert!(tiny > 0.0 && tiny < zoomed_out);
+
+        let back_in = next_editor_zoom(tiny, 2000.0);
+        assert!(back_in > tiny);
+
+        // Extreme negative scroll must not underflow zoom to zero.
+        let safe = next_editor_zoom(0.25, -1_000_000.0);
+        assert!(safe.is_finite() && safe > 0.0);
+
+        let bounds = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 700.0));
+        let fit = fit_editor_zoom(bounds, 1.0, 10);
+        assert!(fit > 0.0 && fit < 0.25);
     }
 
     #[test]

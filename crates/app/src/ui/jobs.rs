@@ -214,6 +214,7 @@ impl PudduScrollApp {
         !self.library_ready
             || !self.loading.is_empty()
             || !self.cover_pending.is_empty()
+            || !self.library_thumb_pending.is_empty()
             || self.preview_job.is_some()
             || !self.pending_uploads.is_empty()
     }
@@ -284,6 +285,23 @@ impl PudduScrollApp {
                         self.status.clear();
                         self.toast(error);
                     }
+                }
+            }
+            IncomingPhoto::LibraryThumb {
+                carousel_id,
+                photo_id,
+                image,
+            } => {
+                if self.route == Route::Carousel(carousel_id)
+                    && self
+                        .library_thumb_pending
+                        .contains(&(carousel_id, photo_id))
+                {
+                    self.pending_uploads.push_back(PendingUpload::LibraryThumb {
+                        carousel_id,
+                        photo_id,
+                        image,
+                    });
                 }
             }
         }
@@ -543,13 +561,48 @@ impl PudduScrollApp {
                 self.preview_job = None;
                 true
             }
+            PendingUpload::LibraryThumb {
+                carousel_id,
+                photo_id,
+                image,
+            } => {
+                let key = (carousel_id, photo_id);
+                if !self.library_thumb_pending.remove(&key) {
+                    return false;
+                }
+                if self.route != Route::Carousel(carousel_id) {
+                    return false;
+                }
+                let present = self
+                    .library
+                    .carousels
+                    .iter()
+                    .find(|carousel| carousel.id == carousel_id)
+                    .is_some_and(|carousel| {
+                        carousel
+                            .library_photos
+                            .iter()
+                            .any(|item| item.id == photo_id)
+                    });
+                if present {
+                    let texture =
+                        texture_from_preview(ctx, format!("lib-{carousel_id}-{photo_id}"), &image);
+                    self.library_textures.insert(key, texture);
+                }
+                present
+            }
         }
     }
 
     pub(super) fn reload_assets(&mut self, ctx: &egui::Context) {
         self.assets.clear();
-        self.pending_uploads
-            .retain(|pending| !matches!(pending, PendingUpload::Frame { .. }));
+        self.library_thumb_pending.clear();
+        self.pending_uploads.retain(|pending| {
+            !matches!(
+                pending,
+                PendingUpload::Frame { .. } | PendingUpload::LibraryThumb { .. }
+            )
+        });
         let Route::Carousel(carousel_id) = self.route else {
             return;
         };

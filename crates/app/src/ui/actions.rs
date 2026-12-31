@@ -222,6 +222,8 @@ impl PudduScrollApp {
             cover: carousel.cover.clone(),
             grid_cells: carousel.grid_cells,
             snapshots: carousel.snapshots.clone(),
+            library_photos: Vec::new(),
+            next_photo_id: 1,
         };
         let file_name = zip_file_name(&packaged.name);
         #[cfg(target_arch = "wasm32")]

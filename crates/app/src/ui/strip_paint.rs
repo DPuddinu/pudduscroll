@@ -39,7 +39,11 @@ impl PudduScrollApp {
             .layout()
             .map(|layout| layout.frames.clone())
             .unwrap_or_default();
-        ordered.sort_by_key(|frame| frame.z);
+        let moving_id = match self.drag {
+            Some(super::Drag::MoveFrame { id, .. }) => Some(id),
+            _ => None,
+        };
+        ordered.sort_by_key(|frame| (moving_id == Some(frame.id), frame.z));
         self.paint_canvases(painter, rect, clip, count);
         let session_id = self.crop_session.as_ref().map(|session| session.id);
         for frame in &ordered {
@@ -190,7 +194,7 @@ impl PudduScrollApp {
             paint_plus(painter, center, radius);
             let response = ui.allocate_rect(hit, egui::Sense::click());
             self.remember(format!("plus-{}", frame.id.0), response.rect);
-            if response.clicked() && !Self::space_held(ui.ctx()) {
+            if response.clicked() {
                 let id = frame.id;
                 self.fill_frame(ui.ctx(), id);
             }
@@ -353,7 +357,7 @@ fn paint_frame_selection_outline(
     }
 }
 
-fn canvas_screen(strip: egui::Rect, count: usize, index: usize) -> egui::Rect {
+pub(super) fn canvas_screen(strip: egui::Rect, count: usize, index: usize) -> egui::Rect {
     let canvas_w = strip.width() / count.max(1) as f32;
     egui::Rect::from_min_size(
         egui::pos2(strip.min.x + index as f32 * canvas_w, strip.min.y),

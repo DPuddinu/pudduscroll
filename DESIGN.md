@@ -131,11 +131,11 @@ A warm charcoal set with one apricot voice and a cream print surface for the str
 
 ## Layout
 
-Desktop Operate layout: menu bar (28px) over toolbar (48px), then editor field with a fixed right rail (320px). Home is a padded charcoal field (16px inset) with two collections — Templates then Carousels — card grids at 12×12 spacing, 18px between sections.
+Desktop Operate layout: menu bar (28px) over toolbar (48px), then an optional collapsible/resizable left Photo Library sidebar (180–420px, default 240px), the editor field, and a fixed right rail (320px). Home is a padded charcoal field (16px inset) with two collections — Templates then Carousels — card grids at 12×12 spacing, 18px between sections.
 
-Cards are fixed: inner 212×248, cover height 132, action row 32, margin 12. Related controls share the current margin and `ui.spacing`; gaps between groups are larger than gaps inside a group. Icon buttons stay 30–34px; crop handle hit is 12px (`CROP_HANDLE_HIT`). New chrome joins the toolbar, the editor, or the rail — not a fourth region.
+Cards are fixed: inner 212×248, cover height 132, action row 32, margin 12. Related controls share the current margin and `ui.spacing`; gaps between groups are larger than gaps inside a group. Icon buttons stay 30–34px; crop handle hit is 12px (`CROP_HANDLE_HIT`). New chrome joins the toolbar, the Photo Library sidebar, the editor, or the rail.
 
-**The Chrome Trinity Rule.** Toolbar, editor, rail. Home cards use `card_frame`; editor chrome sits flat on Charcoal Void and Charcoal Panel.
+**The Chrome Regions Rule.** Toolbar, collapsible Photo Library sidebar, editor, right rail. Home cards use `card_frame`; editor chrome sits flat on Charcoal Void and Charcoal Panel.
 
 ## Elevation & Depth
 

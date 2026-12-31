@@ -484,6 +484,75 @@ impl Layout {
         true
     }
 
+    pub fn move_layer_to_front_index(&mut self, id: FrameId, front_index: usize) -> bool {
+        let mut order: Vec<(i32, FrameId)> = self
+            .frames
+            .iter()
+            .map(|frame| (frame.z, frame.id))
+            .collect();
+        order.sort_by_key(|(z, frame_id)| std::cmp::Reverse((*z, frame_id.0)));
+        let mut ids: Vec<FrameId> = order.into_iter().map(|(_, frame_id)| frame_id).collect();
+        let Some(pos) = ids.iter().position(|frame_id| *frame_id == id) else {
+            return false;
+        };
+        let target = front_index.min(ids.len().saturating_sub(1));
+        if pos == target {
+            return false;
+        }
+        let moved = ids.remove(pos);
+        ids.insert(target, moved);
+        let len = ids.len();
+        for (index, frame_id) in ids.into_iter().enumerate() {
+            if let Some(frame) = self.frames.iter_mut().find(|frame| frame.id == frame_id) {
+                frame.z = (len - 1 - index) as i32;
+            }
+        }
+        self.next_z = self.next_z.max(len as i32);
+        true
+    }
+
+    pub fn elevate_frame_over_overlapping(&mut self, id: FrameId) -> bool {
+        let ratio = self.ratio.value();
+        let Some(dragged) = self.frame(id) else {
+            return false;
+        };
+        let dragged_bounds = frame_world_bounds(dragged, ratio);
+        let mut order: Vec<(i32, FrameId)> = self
+            .frames
+            .iter()
+            .map(|frame| (frame.z, frame.id))
+            .collect();
+        order.sort_by_key(|(z, frame_id)| (*z, frame_id.0));
+        let mut ids: Vec<FrameId> = order.into_iter().map(|(_, frame_id)| frame_id).collect();
+        let Some(dragged_pos) = ids.iter().position(|frame_id| *frame_id == id) else {
+            return false;
+        };
+        let Some(top_overlap_pos) = ids
+            .iter()
+            .enumerate()
+            .filter(|(pos, frame_id)| {
+                *pos > dragged_pos
+                    && self.frame(**frame_id).is_some_and(|other| {
+                        bounds_overlap(dragged_bounds, frame_world_bounds(other, ratio))
+                    })
+            })
+            .map(|(pos, _)| pos)
+            .max()
+        else {
+            return false;
+        };
+        let moved = ids.remove(dragged_pos);
+        ids.insert(top_overlap_pos, moved);
+        let len = ids.len();
+        for (index, frame_id) in ids.into_iter().enumerate() {
+            if let Some(frame) = self.frames.iter_mut().find(|frame| frame.id == frame_id) {
+                frame.z = index as i32;
+            }
+        }
+        self.next_z = self.next_z.max(len as i32);
+        true
+    }
+
     #[must_use]
     pub fn frames_front_to_back(&self) -> Vec<&Frame> {
         crate::model::ordered_front_to_back(&self.frames, |frame| (frame.z, frame.id.0))
@@ -536,91 +605,8 @@ pub fn normalize_rotation(radians: f32) -> f32 {
     if angle.abs() <= 1.0e-5 { 0.0 } else { angle }
 }
 
-#[must_use]
-pub fn frame_local(frame: &Frame, canvas_ratio: f32, x: f32, y: f32) -> (f32, f32) {
-    let center_x = frame.x + frame.w * 0.5;
-    let center_y = frame.y + frame.h * 0.5;
-    unrotate_about(center_x, center_y, frame.rotation, canvas_ratio, x, y)
-}
-
-#[must_use]
-pub fn frame_world(frame: &Frame, canvas_ratio: f32, x: f32, y: f32) -> (f32, f32) {
-    let center_x = frame.x + frame.w * 0.5;
-    let center_y = frame.y + frame.h * 0.5;
-    let ratio = canvas_ratio.max(1.0e-4);
-    let dx = (x - center_x) * ratio;
-    let dy = y - center_y;
-    let (sin, cos) = frame.rotation.sin_cos();
-    let world_x = dx * cos - dy * sin;
-    let world_y = dx * sin + dy * cos;
-    (center_x + world_x / ratio, center_y + world_y)
-}
-
-#[must_use]
-pub fn unrotate_about(
-    center_x: f32,
-    center_y: f32,
-    rotation: f32,
-    canvas_ratio: f32,
-    x: f32,
-    y: f32,
-) -> (f32, f32) {
-    let ratio = canvas_ratio.max(1.0e-4);
-    let dx = (x - center_x) * ratio;
-    let dy = y - center_y;
-    let (sin, cos) = rotation.sin_cos();
-    let local_x = dx * cos + dy * sin;
-    let local_y = -dx * sin + dy * cos;
-    (center_x + local_x / ratio, center_y + local_y)
-}
-
-#[must_use]
-pub fn frame_rotation_from_pointer(frame: &Frame, canvas_ratio: f32, x: f32, y: f32) -> f32 {
-    let center_x = frame.x + frame.w * 0.5;
-    let center_y = frame.y + frame.h * 0.5;
-    let ratio = canvas_ratio.max(1.0e-4);
-    let dx = (x - center_x) * ratio;
-    let dy = y - center_y;
-    if dx * dx + dy * dy < 1.0e-8 {
-        return frame.rotation;
-    }
-    normalize_rotation(dx.atan2(-dy))
-}
-
-fn point_in_frame(frame: &Frame, canvas_ratio: f32, x: f32, y: f32) -> bool {
-    let (local_x, local_y) = frame_local(frame, canvas_ratio, x, y);
-    local_x >= frame.x
-        && local_x <= frame.x + frame.w
-        && local_y >= frame.y
-        && local_y <= frame.y + frame.h
-}
-
-#[must_use]
-pub fn photo_local(frame: &Frame, canvas_ratio: f32, x: f32, y: f32) -> (f32, f32) {
-    let angle = frame.photo.as_ref().map_or(0.0, |photo| photo.rotation);
-    let cx = frame.x + frame.w * 0.5;
-    let cy = frame.y + frame.h * 0.5;
-    let ratio = canvas_ratio.max(1.0e-4);
-    let dx = (x - cx) * ratio;
-    let dy = y - cy;
-    let (sin, cos) = angle.sin_cos();
-    let local_x = dx * cos + dy * sin;
-    let local_y = -dx * sin + dy * cos;
-    (cx + local_x / ratio, cy + local_y)
-}
-
-#[must_use]
-pub fn rotation_from_pointer(frame: &Frame, canvas_ratio: f32, x: f32, y: f32) -> f32 {
-    let cx = frame.x + frame.w * 0.5;
-    let cy = frame.y + frame.h * 0.5;
-    let ratio = canvas_ratio.max(1.0e-4);
-    let dx = (x - cx) * ratio;
-    let dy = y - cy;
-    if dx * dx + dy * dy < 1.0e-8 {
-        return frame.photo.as_ref().map_or(0.0, |photo| photo.rotation);
-    }
-    normalize_rotation(dx.atan2(-dy))
-}
+use crate::frame_math::{frame_local, frame_world, photo_local, point_in_frame};
+use crate::overlap::{bounds_overlap, frame_world_bounds};
 
 struct CoverSize {
     image_w: f32,

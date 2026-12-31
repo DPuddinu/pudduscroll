@@ -9,6 +9,12 @@ use crate::library::library_directory;
 pub const QUALITY_MIN: u8 = 0;
 pub const QUALITY_MAX: u8 = 100;
 pub const DEFAULT_RAIL_WEIGHTS: [f32; 2] = [0.28 / 0.74, 0.46 / 0.74];
+pub const DEFAULT_LIBRARY_WIDTH: f32 = 240.0;
+pub const MIN_LIBRARY_WIDTH: f32 = 180.0;
+pub const MAX_LIBRARY_WIDTH: f32 = 420.0;
+pub const DEFAULT_LIBRARY_THUMB_SIZE: f32 = 104.0;
+pub const MIN_LIBRARY_THUMB_SIZE: f32 = 64.0;
+pub const MAX_LIBRARY_THUMB_SIZE: f32 = 220.0;
 const COUNT: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +173,9 @@ pub struct AppSettings {
     pub format: ExportFormat,
     pub folder: Option<PathBuf>,
     pub rail: [f32; 2],
+    pub library_open: bool,
+    pub library_width: f32,
+    pub library_thumb_size: f32,
     bindings: [KeyboardShortcut; COUNT],
 }
 
@@ -181,6 +190,9 @@ impl Default for AppSettings {
             format: ExportFormat::Jpeg,
             folder: None,
             rail: DEFAULT_RAIL_WEIGHTS,
+            library_open: false,
+            library_width: DEFAULT_LIBRARY_WIDTH,
+            library_thumb_size: DEFAULT_LIBRARY_THUMB_SIZE,
             bindings,
         }
     }
@@ -260,6 +272,9 @@ impl AppSettings {
     }
 
     fn parse_line(&mut self, key: &str, value: &str) {
+        if self.parse_library_line(key, value) {
+            return;
+        }
         match key {
             "quality" => {
                 if let Ok(quality) = value.parse::<u8>() {
@@ -283,6 +298,31 @@ impl AppSettings {
             }
             "bind" => self.parse_bind(value),
             _ => {}
+        }
+    }
+
+    fn parse_library_line(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "library_open" => {
+                self.library_open = value != "0" && value != "false";
+                true
+            }
+            "library_width" => {
+                if let Some(width) = parse_clamped_f32(value, MIN_LIBRARY_WIDTH, MAX_LIBRARY_WIDTH)
+                {
+                    self.library_width = width;
+                }
+                true
+            }
+            "library_thumb_size" => {
+                if let Some(size) =
+                    parse_clamped_f32(value, MIN_LIBRARY_THUMB_SIZE, MAX_LIBRARY_THUMB_SIZE)
+                {
+                    self.library_thumb_size = size;
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -313,6 +353,19 @@ impl AppSettings {
             let _ = writeln!(text, "folder {}", folder.display());
         }
         let _ = writeln!(text, "rail {:.6} {:.6}", self.rail[0], self.rail[1]);
+        let _ = writeln!(text, "library_open {}", u8::from(self.library_open));
+        let _ = writeln!(
+            text,
+            "library_width {:.1}",
+            self.library_width
+                .clamp(MIN_LIBRARY_WIDTH, MAX_LIBRARY_WIDTH)
+        );
+        let _ = writeln!(
+            text,
+            "library_thumb_size {:.1}",
+            self.library_thumb_size
+                .clamp(MIN_LIBRARY_THUMB_SIZE, MAX_LIBRARY_THUMB_SIZE)
+        );
         for command in Command::ALL {
             if !command.rebindable() {
                 continue;
@@ -374,6 +427,14 @@ fn parse_rail(value: &str) -> Option<[f32; 2]> {
         let sum = tool + layers;
         [tool / sum, layers / sum]
     })
+}
+
+fn parse_clamped_f32(value: &str, min: f32, max: f32) -> Option<f32> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|parsed| parsed.is_finite())
+        .map(|parsed| parsed.clamp(min, max))
 }
 
 fn encode_shortcut(shortcut: KeyboardShortcut) -> String {

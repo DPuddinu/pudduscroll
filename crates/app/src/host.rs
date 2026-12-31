@@ -79,6 +79,52 @@ pub fn pick_file(
     }
 }
 
+pub fn pick_images(
+    title: &str,
+    filter: &str,
+    extensions: &'static [&str],
+    done: impl FnOnce(Vec<PickedFile>) + Send + 'static,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let picked = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(filter, extensions)
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(PickedFile::Path)
+            .collect();
+        done(picked);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let title = title.to_string();
+        let filter = filter.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let handles = rfd::AsyncFileDialog::new()
+                .set_title(&title)
+                .add_filter(&filter, extensions)
+                .pick_files()
+                .await
+                .unwrap_or_default();
+            let mut picked = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let name = handle.file_name();
+                let bytes = handle.read().await;
+                picked.push(PickedFile::Bytes { name, bytes });
+            }
+            done(picked);
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_folder(title: &str, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let picked = rfd::FileDialog::new().set_title(title).pick_folder();
+    done(picked);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_path(
     title: &str,

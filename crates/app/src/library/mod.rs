@@ -1,4 +1,5 @@
 mod codec;
+mod codec_text;
 mod package;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,16 @@ impl DiskScope {
             None => format!("c{}-cover.{ext}", self.carousel_id),
         }
     }
+
+    pub(super) fn library_file(self, photo_id: u64, ext: &str) -> String {
+        format!("c{}-lib{photo_id}.{ext}", self.carousel_id)
+    }
+}
+
+#[derive(Clone)]
+pub struct LibraryPhoto {
+    pub id: u64,
+    pub blob: Blob,
 }
 
 #[derive(Clone)]
@@ -143,6 +154,8 @@ pub struct Carousel {
     pub cover: Option<Blob>,
     pub grid_cells: i32,
     pub snapshots: Vec<Snapshot>,
+    pub library_photos: Vec<LibraryPhoto>,
+    pub next_photo_id: u64,
 }
 
 pub struct Library {
@@ -276,6 +289,8 @@ impl Library {
                 cover,
                 grid_cells,
                 snapshots,
+                library_photos: Vec::new(),
+                next_photo_id: 1,
             },
         );
         self.touch_images();
@@ -408,6 +423,8 @@ impl Library {
             cover: None,
             grid_cells: DEFAULT_GRID_CELLS,
             snapshots: Vec::new(),
+            library_photos: Vec::new(),
+            next_photo_id: 1,
         });
         id
     }
@@ -432,8 +449,43 @@ impl Library {
             cover: None,
             grid_cells: DEFAULT_GRID_CELLS,
             snapshots: Vec::new(),
+            library_photos: Vec::new(),
+            next_photo_id: 1,
         });
         Some(id)
+    }
+
+    pub fn add_library_photo(&mut self, carousel_id: u64, blob: Blob) -> Option<u64> {
+        let carousel = self
+            .carousels
+            .iter_mut()
+            .find(|carousel| carousel.id == carousel_id)?;
+        let photo_id = carousel.next_photo_id.max(1);
+        carousel.next_photo_id = photo_id.saturating_add(1);
+        carousel
+            .library_photos
+            .push(LibraryPhoto { id: photo_id, blob });
+        self.touch_images();
+        Some(photo_id)
+    }
+
+    pub fn remove_library_photos(&mut self, carousel_id: u64, ids: &HashSet<u64>) -> bool {
+        let Some(carousel) = self
+            .carousels
+            .iter_mut()
+            .find(|carousel| carousel.id == carousel_id)
+        else {
+            return false;
+        };
+        let before = carousel.library_photos.len();
+        carousel
+            .library_photos
+            .retain(|item| !ids.contains(&item.id));
+        if carousel.library_photos.len() == before {
+            return false;
+        }
+        self.touch_images();
+        true
     }
 
     pub fn set_photo(&mut self, carousel_id: u64, frame_id: FrameId, blob: Blob) {
@@ -589,6 +641,26 @@ pub fn load_blob(path: &Path) -> Result<Blob, String> {
     decode_blob(path, bytes)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_library_blob(path: &Path) -> Result<Blob, String> {
+    let mut blob = load_blob(path)?;
+    blob.source = Some(path.to_string_lossy().to_string());
+    Ok(blob)
+}
+
+pub(crate) fn make_library_thumbnail(blob: &Blob, max_edge: u32) -> RgbaImage {
+    let screen = blob.screen();
+    let (w, h) = (screen.width(), screen.height());
+    let edge = w.max(h);
+    if edge <= max_edge || max_edge == 0 {
+        return (*screen).clone();
+    }
+    let scale = max_edge as f32 / edge as f32;
+    let tw = ((w as f32 * scale).round() as u32).max(1);
+    let th = ((h as f32 * scale).round() as u32).max(1);
+    image::imageops::resize(&*screen, tw, th, image::imageops::FilterType::Triangle)
+}
+
 fn decode_blob(path: &Path, bytes: Vec<u8>) -> Result<Blob, String> {
     let raster = raster_from_bytes(&bytes)
         .map_err(|error| format!("Could not decode {}: {error}", path.display()))?;
@@ -715,6 +787,9 @@ pub(super) fn referenced_image_names(library: &Library) -> HashSet<String> {
             &carousel.disk,
             carousel.cover.as_ref(),
         );
+        for item in &carousel.library_photos {
+            names.insert(DiskScope::carousel(carousel.id).library_file(item.id, &item.blob.ext));
+        }
         for snapshot in &carousel.snapshots {
             collect_scope_names(
                 &mut names,
@@ -740,6 +815,12 @@ fn image_files(library: &Library) -> Vec<(String, Arc<[u8]>)> {
             &carousel.photos,
             carousel.cover.as_ref(),
         );
+        for item in &carousel.library_photos {
+            files.push((
+                DiskScope::carousel(carousel.id).library_file(item.id, &item.blob.ext),
+                Arc::clone(&item.blob.bytes),
+            ));
+        }
         for snapshot in &carousel.snapshots {
             collect_scope_files(
                 &mut files,

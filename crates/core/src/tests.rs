@@ -1653,6 +1653,61 @@ fn a_span_selects_every_canvas_it_touches() {
 }
 
 #[test]
+fn most_overlapping_canvas_picks_largest_overlap_and_breaks_ties() {
+    let mut layout = Layout::new(AspectRatio::SQUARE);
+    layout.set_canvas_count(5);
+    let id = layout.add_frame(2);
+
+    layout.set_frame_rect(id, 2.0, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, None), Some(2));
+
+    // Straddling 1 and 2: more on canvas 1
+    layout.set_frame_rect(id, 1.4, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(2)), Some(1));
+
+    // Straddling 1 and 2: more on canvas 2
+    layout.set_frame_rect(id, 1.6, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(1)), Some(2));
+
+    // Exact 50/50 tie across 1 and 2
+    layout.set_frame_rect(id, 1.5, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(2)), Some(2));
+    assert_eq!(layout.most_overlapping_canvas(id, Some(1)), Some(1));
+    assert_eq!(layout.most_overlapping_canvas(id, None), Some(1));
+    assert_eq!(layout.most_overlapping_canvas(id, Some(0)), Some(1));
+
+    // Outside the strip on every side -> None
+    layout.set_frame_rect(id, -1.5, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(0)), None);
+    layout.set_frame_rect(id, 5.2, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(4)), None);
+    layout.set_frame_rect(id, 1.0, -1.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(1)), None);
+    layout.set_frame_rect(id, 1.0, 1.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(1)), None);
+
+    // Partial vertical overlap still counts
+    layout.set_frame_rect(id, 0.0, -0.45, 1.0, 0.7);
+    assert_eq!(layout.most_overlapping_canvas(id, None), Some(0));
+
+    // Zero-area touch on seam prefers the overlapping canvas
+    layout.set_frame_rect(id, 1.0, 0.0, 1.0, 1.0);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(0)), Some(1));
+
+    // Rotated frame overlapping canvases
+    layout.set_ratio(AspectRatio::FOUR_FIVE);
+    layout.set_frame_rect(id, 1.4, 0.1, 1.0, 0.8);
+    layout.set_frame_rotation(id, 0.35);
+    assert_eq!(layout.most_overlapping_canvas(id, None), Some(1));
+    layout.set_frame_rect(id, 1.6, 0.1, 1.0, 0.8);
+    assert_eq!(layout.most_overlapping_canvas(id, None), Some(2));
+    layout.set_frame_rect(id, -2.5, 0.0, 0.8, 0.8);
+    assert_eq!(layout.most_overlapping_canvas(id, Some(0)), None);
+
+    assert_eq!(layout.most_overlapping_canvas(FrameId(999), None), None);
+}
+
+#[test]
 fn move_frame_swaps_order_with_the_neighbor_and_keeps_each_width() {
     let mut layout = Layout::new(AspectRatio::SQUARE);
     layout.set_canvas_count(2);
@@ -2049,4 +2104,53 @@ fn jpeg_with_orientation(width: u32, height: u32, pixel: [u8; 4], orientation: u
         .write_image(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
         .unwrap();
     bytes
+}
+
+#[test]
+fn elevating_overlapping_frame_places_it_one_level_above_highest_overlap() {
+    let mut layout = Layout::new(AspectRatio::FOUR_FIVE);
+    layout.set_canvas_count(2);
+    let b = layout.add_frame(1); // z = 0 (bottom)
+    layout.set_frame_rect(b, 1.1, 0.2, 0.5, 0.5);
+    let a = layout.add_frame(0); // z = 1 (middle)
+    layout.set_frame_rect(a, 0.1, 0.1, 0.8, 0.8);
+    let top = layout.add_frame(1); // z = 2 (top, non-overlapping with A)
+    layout.set_frame_rect(top, 1.5, 0.1, 0.4, 0.4);
+
+    // Move B so it overlaps A but not `top`.
+    layout.set_frame_rect(b, 0.2, 0.2, 0.5, 0.5);
+    assert!(layout.elevate_frame_over_overlapping(b));
+
+    let order: Vec<FrameId> = layout
+        .frames_front_to_back()
+        .into_iter()
+        .map(|frame| frame.id)
+        .collect();
+    // Front-to-back: top, then B (1 level above A), then A.
+    assert_eq!(order, vec![top, b, a]);
+
+    // Calling again when B is already above A makes no change.
+    assert!(!layout.elevate_frame_over_overlapping(b));
+}
+
+#[test]
+fn move_layer_to_front_index_reorders_cleanly() {
+    let mut layout = Layout::new(AspectRatio::FOUR_FIVE);
+    let f0 = layout.add_frame(0);
+    layout.set_frame_rect(f0, 0.0, 0.0, 0.3, 0.3);
+    let f1 = layout.add_frame(0);
+    layout.set_frame_rect(f1, 0.2, 0.2, 0.3, 0.3);
+    let f2 = layout.add_frame(0);
+    layout.set_frame_rect(f2, 0.4, 0.4, 0.3, 0.3);
+
+    // Front-to-back initially: [f2, f1, f0]
+    assert!(layout.move_layer_to_front_index(f0, 0));
+    let order: Vec<FrameId> = layout
+        .frames_front_to_back()
+        .into_iter()
+        .map(|frame| frame.id)
+        .collect();
+    assert_eq!(order, vec![f0, f2, f1]);
+
+    assert!(!layout.move_layer_to_front_index(f0, 0));
 }

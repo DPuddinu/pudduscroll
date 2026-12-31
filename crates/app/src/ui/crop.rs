@@ -68,13 +68,12 @@ impl CropPointer {
 fn next_crop_gesture(
     current: Option<CropGesture>,
     pointer: &CropPointer,
-    space: bool,
     editor: egui::Rect,
     image_rect: egui::Rect,
     crop_rect: egui::Rect,
     crop_now: Crop,
 ) -> Option<CropGesture> {
-    if current.is_some() || space {
+    if current.is_some() {
         return current;
     }
     let origin = pointer.origin().filter(|pos| editor.contains(*pos))?;
@@ -99,24 +98,9 @@ fn next_crop_gesture(
 fn update_idle_crop_cursor(
     ctx: &egui::Context,
     pointer: &CropPointer,
-    space: bool,
     editor: egui::Rect,
     crop_rect: egui::Rect,
 ) {
-    if space {
-        if let Some(pos) = pointer.latest.or(pointer.interact).or(pointer.press)
-            && editor.contains(pos)
-        {
-            let grabbing =
-                pointer.down && pointer.press.is_some_and(|origin| editor.contains(origin));
-            ctx.set_cursor_icon(if grabbing {
-                egui::CursorIcon::Grabbing
-            } else {
-                egui::CursorIcon::Grab
-            });
-        }
-        return;
-    }
     if let Some(pos) = pointer.latest.or(pointer.interact)
         && editor.contains(pos)
         && let Some(handle) = crop_handle_at(crop_rect, pos)
@@ -212,11 +196,9 @@ impl PudduScrollApp {
         let lock = crop_lock_ratio(session.preset, photo.image_width, photo.image_height);
         let crop_rect = crop_to_screen(image_rect, session.crop);
         let pointer = CropPointer::read(ctx);
-        let space = Self::space_held(ctx);
         let gesture = next_crop_gesture(
             session.drag,
             &pointer,
-            space,
             editor,
             image_rect,
             crop_rect,
@@ -245,7 +227,7 @@ impl PudduScrollApp {
                     ctx.set_dragged_id(egui::Id::unique("crop-gesture"));
                 }
             }
-            None => update_idle_crop_cursor(ctx, &pointer, space, editor, crop_rect),
+            None => update_idle_crop_cursor(ctx, &pointer, editor, crop_rect),
         }
         if pointer.released {
             if gesture.is_some() {

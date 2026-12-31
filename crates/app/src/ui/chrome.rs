@@ -17,6 +17,7 @@ pub(super) fn short_name(name: &str) -> String {
 }
 
 #[derive(Clone, Copy)]
+#[expect(dead_code, reason = "layer directional glyphs kept in icon set")]
 pub(super) enum Glyph {
     Left,
     Right,

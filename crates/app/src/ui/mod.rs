@@ -10,6 +10,8 @@ mod history;
 mod home;
 mod jobs;
 mod modals;
+mod photo_library;
+mod photo_library_import;
 mod rail;
 mod session;
 mod settings;
@@ -20,7 +22,7 @@ mod strip_paint;
 mod toast;
 mod toolbar;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -55,7 +57,6 @@ const PLUS_FILL: egui::Color32 = egui::Color32::from_rgb(28, 28, 28);
 const INK: egui::Color32 = egui::Color32::BLACK;
 const OUTSIDE_FRAME_ALPHA: u8 = 102;
 const DEFAULT_EDITOR_ZOOM: f32 = 0.7;
-const MIN_EDITOR_ZOOM: f32 = 0.25;
 const MAX_EDITOR_ZOOM: f32 = 4.0;
 const EDITOR_ZOOM_SPEED: f32 = 1.0 / 200.0;
 const UNDO_LIMIT: usize = 50;
@@ -110,6 +111,7 @@ enum Confirm {
     RemovePhoto(FrameId),
     LoadImage(FrameId),
     DeleteSnapshot(u64),
+    DeleteLibraryPhotos(Vec<u64>),
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +197,10 @@ enum DecodeTarget {
     DiskFrame { carousel_id: u64, frame_id: FrameId },
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "carousel import message is sent once per import action"
+)]
 enum IncomingPhoto {
     Library(Result<Library, String>),
     Chosen {
@@ -217,6 +223,11 @@ enum IncomingPhoto {
     },
     Shared(Result<String, String>),
     Imported(Option<Result<Carousel, String>>),
+    LibraryThumb {
+        carousel_id: u64,
+        photo_id: u64,
+        image: RgbaImage,
+    },
 }
 
 enum PendingUpload {
@@ -235,6 +246,11 @@ enum PendingUpload {
     Phone {
         revision: u64,
         index: usize,
+        image: RgbaImage,
+    },
+    LibraryThumb {
+        carousel_id: u64,
+        photo_id: u64,
         image: RgbaImage,
     },
 }
@@ -265,6 +281,7 @@ pub struct PudduScrollApp {
     preview_job: Option<(u64, usize)>,
     geometry_revision: u64,
     drag: Option<Drag>,
+    layer_drag: Option<rail::LayerDragState>,
     gesture: String,
     status: String,
     toaster: toast::Toaster,
@@ -328,4 +345,13 @@ pub struct PudduScrollApp {
     name_dirty: bool,
     widgets: Vec<(String, egui::Rect)>,
     plus_rects: Vec<(FrameId, egui::Rect)>,
+    library_panel_focus: bool,
+    library_selected: HashSet<u64>,
+    library_anchor: Option<u64>,
+    library_marquee: Option<(egui::Pos2, egui::Pos2)>,
+    library_drag_photo: Option<(u64, egui::Pos2)>,
+    library_resizing: bool,
+    library_textures: HashMap<(u64, u64), egui::TextureHandle>,
+    library_thumb_pending: HashSet<(u64, u64)>,
+    library_import: Option<photo_library::LibraryImportState>,
 }

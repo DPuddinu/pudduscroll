@@ -1,4 +1,4 @@
-PudduScroll 0.7.0 lets you flip photos horizontally and vertically.
+PudduScroll 0.8.0 adds a Photo Library sidebar and drag-to-reorder layers.
 
 ## Downloads
 
@@ -28,6 +28,8 @@ Templates and carousels are saved on this machine:
 
 ## New
 
-- Use Flip horizontal and Flip vertical in the Photo tools to mirror a photo.
-- Flipped photos stay mirrored when you crop or export.
-- Press Enter to confirm a delete or replace dialog, or Escape to cancel.
+- Open the Library sidebar to import photos for a carousel and drag them onto frames or canvases.
+- Resize or collapse the Library sidebar from its edge or the toolbar.
+- Drag rows in the Layers panel to change which frames sit in front.
+- Hold the middle mouse button and drag to pan around the strip.
+- Dragging a frame onto another canvas selects the canvas with the most overlap.

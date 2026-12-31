@@ -19,6 +19,19 @@ impl PudduScrollApp {
             if home.clicked() {
                 self.go_home();
             }
+            if matches!(self.route, Route::Carousel(_)) {
+                let lib_label = if self.settings.library_open {
+                    "Hide library"
+                } else {
+                    "Library"
+                };
+                let lib_btn = ui.selectable_label(self.settings.library_open, lib_label);
+                self.remember("toggle-library", lib_btn.rect);
+                if lib_btn.clicked() {
+                    self.settings.library_open = !self.settings.library_open;
+                    let _ = self.settings.save();
+                }
+            }
             ui.label(egui::RichText::new(kind).color(MUTED));
             ui.label(egui::RichText::new(short_name(&name)).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

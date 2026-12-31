@@ -57,6 +57,7 @@ impl PudduScrollApp {
             preview_job: None,
             geometry_revision: 0,
             drag: None,
+            layer_drag: None,
             gesture: "none".to_string(),
             status: String::new(),
             toaster: super::toast::Toaster::default(),
@@ -120,6 +121,15 @@ impl PudduScrollApp {
             name_dirty: false,
             widgets: Vec::new(),
             plus_rects: Vec::new(),
+            library_panel_focus: false,
+            library_selected: std::collections::HashSet::new(),
+            library_anchor: None,
+            library_marquee: None,
+            library_drag_photo: None,
+            library_resizing: false,
+            library_textures: HashMap::new(),
+            library_thumb_pending: std::collections::HashSet::new(),
+            library_import: None,
         }
     }
 
@@ -463,11 +473,6 @@ impl PudduScrollApp {
             return;
         }
         let ran = self.dispatch_shortcuts(ctx);
-        if !matches!(self.route, Route::Home) && !self.settings_open {
-            ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-            });
-        }
         if !ran && self.export_open {
             self.step_export_preview_keys(ctx);
         }
@@ -527,6 +532,10 @@ impl PudduScrollApp {
     }
 
     pub(super) fn delete_selection(&mut self) {
+        if self.library_panel_focus && !self.library_selected.is_empty() {
+            self.prompt_delete_library_photos();
+            return;
+        }
         if let Some(id) = self.selected {
             let has_photo = self
                 .layout()
@@ -768,11 +777,14 @@ impl PudduScrollApp {
         self.link_open = false;
         self.assets.clear();
         self.loading.clear();
+        self.library_thumb_pending.clear();
         self.preview_job = None;
         self.pending_uploads.retain(|pending| {
             !matches!(
                 pending,
-                PendingUpload::Frame { .. } | PendingUpload::Phone { .. }
+                PendingUpload::Frame { .. }
+                    | PendingUpload::Phone { .. }
+                    | PendingUpload::LibraryThumb { .. }
             )
         });
         self.plus_rects.clear();

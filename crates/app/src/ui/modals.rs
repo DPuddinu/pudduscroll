@@ -309,6 +309,21 @@ impl PudduScrollApp {
                     action: "Delete",
                 })
             }
+            Confirm::DeleteLibraryPhotos(ids) => {
+                if ids.is_empty() {
+                    return None;
+                }
+                let body = if ids.len() == 1 {
+                    "This photo will be removed from the library.".to_string()
+                } else {
+                    format!("{} photos will be removed from the library.", ids.len())
+                };
+                Some(ConfirmCopy {
+                    title: "Remove from library?",
+                    body,
+                    action: "Remove",
+                })
+            }
         }
     }
 
@@ -331,6 +346,19 @@ impl PudduScrollApp {
             Confirm::RemovePhoto(id) => self.remove_photo(id),
             Confirm::LoadImage(id) => self.fill_frame(ctx, id),
             Confirm::DeleteSnapshot(id) => self.delete_named_snapshot(id),
+            Confirm::DeleteLibraryPhotos(ids) => {
+                if let Route::Carousel(carousel_id) = self.route {
+                    let set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+                    if self.library.remove_library_photos(carousel_id, &set) {
+                        for id in ids {
+                            self.library_selected.remove(&id);
+                            self.library_textures.remove(&(carousel_id, id));
+                        }
+                        self.library_anchor = None;
+                        self.note_geometry();
+                    }
+                }
+            }
         }
     }
 

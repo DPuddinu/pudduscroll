@@ -103,7 +103,7 @@ impl PudduScrollApp {
             return;
         }
         let zoom = next_editor_zoom(self.editor_zoom, scroll.y);
-        if (zoom - self.editor_zoom).abs() < 1.0e-4 {
+        if (zoom - self.editor_zoom).abs() <= self.editor_zoom * 1.0e-5 {
             return;
         }
         let new_size = editor_strip_size(bounds, zoom, ratio, count);
@@ -164,30 +164,24 @@ impl PudduScrollApp {
         true
     }
 
-    pub(super) fn space_held(ctx: &egui::Context) -> bool {
-        !ctx.egui_wants_keyboard_input() && ctx.input(|input| input.key_down(egui::Key::Space))
-    }
-
-    pub(super) fn apply_space_pan(&mut self, ui: &egui::Ui, bounds: egui::Rect) {
+    pub(super) fn apply_middle_pan(&mut self, ui: &egui::Ui, bounds: egui::Rect) -> bool {
         if self.export_open
             || self.overwrite_dir.is_some()
             || self.create_open
             || self.confirm.is_some()
-            || !Self::space_held(ui.ctx())
+            || self.library_resizing
         {
-            return;
+            return false;
         }
-        let (down, released, delta, press, latest) = ui.input(|input| {
+        let (down, released, delta, press) = ui.input(|input| {
             let pointer = &input.pointer;
             (
-                pointer.primary_down(),
-                pointer.primary_released(),
+                pointer.button_down(egui::PointerButton::Middle),
+                pointer.button_released(egui::PointerButton::Middle),
                 pointer.delta(),
                 pointer.press_origin(),
-                pointer.latest_pos(),
             )
         });
-        let over_editor = latest.is_some_and(|pos| bounds.contains(pos));
         let origin = press.filter(|origin| {
             bounds.contains(*origin)
                 && ui
@@ -199,29 +193,23 @@ impl PudduScrollApp {
                 .crop_session
                 .as_ref()
                 .is_some_and(|session| session.drag.is_some());
-        if over_editor && !blocked {
-            ui.ctx().set_cursor_icon(if down && origin.is_some() {
-                egui::CursorIcon::Grabbing
-            } else {
-                egui::CursorIcon::Grab
-            });
-        }
-        if blocked || self.center_strip || origin.is_none() {
-            return;
+        if blocked || origin.is_none() {
+            return false;
         }
         if !down {
             if released {
                 ui.ctx().stop_dragging();
             }
-            return;
+            return false;
         }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         ui.ctx().set_dragged_id(egui::Id::unique("strip-pan"));
-        if delta == egui::Vec2::ZERO {
-            return;
+        if delta != egui::Vec2::ZERO {
+            self.strip_pan += delta;
+            self.center_strip = false;
+            self.gesture = "view".to_string();
         }
-        self.strip_pan += delta;
-        self.center_strip = false;
-        self.gesture = "view".to_string();
+        true
     }
 
     fn reveal_canvas_pan(&mut self, bounds: egui::Rect, size: egui::Vec2, count: usize) {
@@ -270,7 +258,7 @@ impl PudduScrollApp {
         self.reveal_canvas_pan(bounds, size, count);
         self.apply_wheel_zoom(ui, bounds, size);
         let size = editor_strip_size(bounds, self.editor_zoom, ratio, count);
-        self.apply_space_pan(ui, bounds);
+        let _middle_pan = self.apply_middle_pan(ui, bounds);
         let _ = ui.allocate_rect(bounds, egui::Sense::hover());
         let strip_rect = egui::Rect::from_min_size(bounds.min + self.strip_pan, size);
         ui.scope_builder(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
@@ -396,13 +384,17 @@ impl PudduScrollApp {
         editor: egui::Rect,
         layer: egui::LayerId,
     ) {
-        if self.export_open || self.overwrite_dir.is_some() || self.confirm.is_some() {
+        if self.export_open
+            || self.overwrite_dir.is_some()
+            || self.confirm.is_some()
+            || self.library_resizing
+        {
             return;
         }
         let pointer = StripPointer::read(ctx);
         let touch = ctx.input(egui::InputState::any_touches);
-        let space = Self::space_held(ctx);
-        if self.drag.is_none() && pointer.pressed && !space {
+        let middle_down = ctx.input(|input| input.pointer.button_down(egui::PointerButton::Middle));
+        if self.drag.is_none() && pointer.pressed && !middle_down {
             self.handle_strip_press(ctx, rect, editor, layer, pointer, touch);
         }
         if self.drag.is_some()
@@ -411,10 +403,11 @@ impl PudduScrollApp {
         {
             self.update_drag(rect, pos);
         }
-        if self.drag.is_none() && pointer.down && !space {
-            self.handle_background_pan(ctx, rect, editor, pointer, touch);
+        let mut bg_panning = false;
+        if self.drag.is_none() && pointer.down && !middle_down {
+            bg_panning = self.handle_background_pan(ctx, rect, editor, pointer, touch);
         }
-        self.apply_drag_cursor(ctx, rect, editor, pointer, space);
+        self.apply_drag_cursor(ctx, rect, editor, pointer, middle_down || bg_panning);
         if pointer.released {
             self.finish_strip_drag(ctx);
         }
@@ -435,20 +428,30 @@ impl PudduScrollApp {
         if !editor.contains(origin) || ctx.layer_id_at(origin).is_some_and(|hit| hit != layer) {
             return;
         }
+        self.library_panel_focus = false;
         let gesture = self.gesture_at(rect, origin);
         if touch && gesture.as_ref().is_none_or(is_finger_view) {
-            self.active_canvas = self
-                .canvas_index_at(rect, origin)
-                .or_else(|| self.canvas_for_press(rect, origin));
+            self.active_canvas = self.canvas_index_at(rect, origin).or_else(|| {
+                gesture
+                    .as_ref()
+                    .and_then(|drag| self.canvas_under_frame(drag.id()))
+            });
             return;
         }
         let frame_hit = self.hits_frame_or_handle(rect, origin);
-        self.active_canvas = if frame_hit {
-            self.canvas_for_press(rect, origin)
+        let plus_hit = self.plus_hit(origin);
+        self.active_canvas = if let Some(drag) = gesture.as_ref() {
+            self.canvas_under_frame(drag.id())
+        } else if frame_hit && !plus_hit {
+            let count = self.metrics().map_or(1, |(_, count)| count);
+            let (nx, ny) = screen_to_norm(rect, count, origin);
+            self.layout()
+                .and_then(|layout| layout.frame_at(nx, ny))
+                .and_then(|id| self.canvas_under_frame(id))
         } else {
             self.canvas_index_at(rect, origin)
         };
-        if (self.active_canvas.is_some() || frame_hit) && !self.plus_hit(origin) {
+        if (self.active_canvas.is_some() || frame_hit) && !plus_hit {
             self.begin_drag(rect, origin);
         }
     }
@@ -460,7 +463,7 @@ impl PudduScrollApp {
         editor: egui::Rect,
         pointer: StripPointer,
         touch: bool,
-    ) {
+    ) -> bool {
         let Some(origin) = pointer.press.filter(|origin| {
             editor.contains(*origin)
                 && ctx
@@ -470,20 +473,23 @@ impl PudduScrollApp {
                     .gesture_at(rect, *origin)
                     .is_none_or(|drag| touch && is_finger_view(&drag))
         }) else {
-            return;
+            return false;
         };
         let Some(pos) = pointer.latest.or(pointer.interact) else {
-            return;
+            return false;
         };
         if pos.distance(origin) <= 6.0 {
-            return;
+            return false;
         }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        ctx.set_dragged_id(egui::Id::unique("strip-pan"));
         let delta = ctx.input(|input| input.pointer.delta());
         if delta != egui::Vec2::ZERO {
             self.strip_pan += delta;
             self.center_strip = false;
             self.gesture = "view".to_string();
         }
+        true
     }
 
     fn apply_drag_cursor(
@@ -492,7 +498,7 @@ impl PudduScrollApp {
         rect: egui::Rect,
         editor: egui::Rect,
         pointer: StripPointer,
-        space: bool,
+        panning: bool,
     ) {
         match self.drag {
             Some(
@@ -513,22 +519,20 @@ impl PudduScrollApp {
                 }
             }
             None => {
+                if panning {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    return;
+                }
                 let Some(pos) = pointer.latest.or(pointer.interact).or(pointer.press) else {
                     return;
                 };
                 if !editor.contains(pos) {
                     return;
                 }
-                if space {
-                    let grabbing =
-                        pointer.down && pointer.press.is_some_and(|origin| editor.contains(origin));
-                    ctx.set_cursor_icon(if grabbing {
-                        egui::CursorIcon::Grabbing
-                    } else {
-                        egui::CursorIcon::Grab
-                    });
-                } else if let Some(icon) = self.cursor_at(rect, pos) {
+                if let Some(icon) = self.cursor_at(rect, pos) {
                     ctx.set_cursor_icon(icon);
+                } else {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
         }
@@ -540,8 +544,12 @@ impl PudduScrollApp {
         };
         match drag {
             Drag::Pan { .. } => self.gesture = "pan".to_string(),
-            Drag::Rotate { .. } | Drag::RotateFrame { .. } => {
+            Drag::Rotate { .. } => {
                 self.gesture = "rotate".to_string();
+            }
+            Drag::RotateFrame { id } => {
+                self.gesture = "rotate".to_string();
+                self.active_canvas = self.canvas_under_frame(id);
             }
             Drag::MoveFrame { id, .. } => {
                 if self.snap_to_grid {
@@ -550,6 +558,10 @@ impl PudduScrollApp {
                 } else {
                     self.gesture = "frame".to_string();
                 }
+                if let Some(layout) = self.layout_mut() {
+                    layout.elevate_frame_over_overlapping(id);
+                }
+                self.active_canvas = self.canvas_under_frame(id);
             }
             Drag::ResizeFrame { id, handle, .. } => {
                 if self.snap_to_grid {
@@ -558,6 +570,7 @@ impl PudduScrollApp {
                 } else {
                     self.gesture = "frame".to_string();
                 }
+                self.active_canvas = self.canvas_under_frame(id);
             }
         }
         self.seal_drag();
@@ -623,6 +636,7 @@ impl PudduScrollApp {
                 if let Some(layout) = self.layout_mut() {
                     layout.set_frame_rect(id, nx - grab_x, ny - grab_y, frame.w, frame.h);
                 }
+                self.active_canvas = self.canvas_under_frame(id);
             }
             Some(Drag::ResizeFrame {
                 id,
@@ -644,6 +658,7 @@ impl PudduScrollApp {
                 if let Some(layout) = self.layout_mut() {
                     layout.set_frame_rect(id, resized.x, resized.y, resized.w, resized.h);
                 }
+                self.active_canvas = self.canvas_under_frame(id);
             }
             Some(Drag::Pan { id, grab_x, grab_y }) => {
                 let Some(frame) = self.layout().and_then(|layout| layout.frame(id)).cloned() else {
@@ -674,25 +689,13 @@ impl PudduScrollApp {
                 if let Some(layout) = self.layout_mut() {
                     layout.set_frame_rotation(id, angle);
                 }
+                self.active_canvas = self.canvas_under_frame(id);
             }
             None => {}
         }
     }
 
     pub(super) fn strip_cursor(&self, response: &egui::Response, rect: egui::Rect) {
-        let cropping = self
-            .crop_session
-            .as_ref()
-            .is_some_and(|session| session.drag.is_some());
-        if self.drag.is_none() && !cropping && Self::space_held(&response.ctx) {
-            let down = response.ctx.input(|input| input.pointer.primary_down());
-            response.clone().on_hover_cursor(if down {
-                egui::CursorIcon::Grabbing
-            } else {
-                egui::CursorIcon::Grab
-            });
-            return;
-        }
         if self.crop_session.is_some() {
             if let Some(icon) = self.crop_cursor(response, rect) {
                 response.clone().on_hover_cursor(icon);
@@ -707,7 +710,14 @@ impl PudduScrollApp {
                 | Drag::RotateFrame { .. },
             ) => Some(egui::CursorIcon::Grabbing),
             Some(Drag::ResizeFrame { handle, .. }) => Some(cursor_for(handle)),
-            None => self.hover_cursor(response, rect),
+            None => {
+                if response.ctx.dragged_id() == Some(egui::Id::unique("strip-pan")) {
+                    Some(egui::CursorIcon::Grabbing)
+                } else {
+                    self.hover_cursor(response, rect)
+                        .or(Some(egui::CursorIcon::Grab))
+                }
+            }
         };
         if let Some(icon) = icon {
             response.clone().on_hover_cursor(icon);
@@ -768,32 +778,8 @@ impl PudduScrollApp {
     }
 
     pub(super) fn canvas_under_frame(&self, id: FrameId) -> Option<usize> {
-        let layout = self.layout()?;
-        let frame = layout.frame(id)?;
-        let count = layout.canvas_count;
-        if count == 0 {
-            return None;
-        }
-        let center = frame.x + frame.w * 0.5;
-        let index = if center.is_finite() {
-            center.floor() as isize
-        } else {
-            0
-        };
-        Some(index.clamp(0, count as isize - 1) as usize)
-    }
-
-    fn canvas_for_press(&self, strip: egui::Rect, pos: egui::Pos2) -> Option<usize> {
-        let count = self.metrics()?.1;
-        let (x, y) = screen_to_norm(strip, count, pos);
-        if let Some(column) = column_at(count, x) {
-            return Some(column);
-        }
-        let id = self
-            .layout()
-            .and_then(|layout| layout.frame_at(x, y))
-            .or(self.selected)?;
-        self.canvas_under_frame(id)
+        self.layout()?
+            .most_overlapping_canvas(id, self.active_canvas)
     }
 
     fn canvas_index_at(&self, strip: egui::Rect, pos: egui::Pos2) -> Option<usize> {
@@ -805,17 +791,6 @@ impl PudduScrollApp {
 
 fn is_finger_view(drag: &Drag) -> bool {
     matches!(drag, Drag::MoveFrame { .. } | Drag::Pan { .. })
-}
-
-fn column_at(count: usize, x: f32) -> Option<usize> {
-    if count == 0 || !x.is_finite() || x < 0.0 || x > count as f32 {
-        return None;
-    }
-    if (x - count as f32).abs() <= f32::EPSILON {
-        Some(count - 1)
-    } else {
-        Some(x.floor() as usize)
-    }
 }
 
 fn frame_rotate_hit(screen: egui::Rect, angle: f32, pos: egui::Pos2) -> bool {
