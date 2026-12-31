@@ -252,61 +252,53 @@ impl AppSettings {
         let mut settings = Self::default();
         for line in text.lines() {
             let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((key, value)) = line.split_once(' ') else {
-                continue;
-            };
-            let value = value.trim();
-            match key {
-                "quality" => {
-                    if let Ok(quality) = value.parse::<u8>() {
-                        settings.quality = quality.min(QUALITY_MAX);
-                    }
-                }
-                "format" => match value {
-                    "jpeg" | "jpg" => settings.format = ExportFormat::Jpeg,
-                    "png" => settings.format = ExportFormat::Png,
-                    _ => {}
-                },
-                "folder" => {
-                    if !value.is_empty() {
-                        settings.folder = Some(PathBuf::from(value));
-                    }
-                }
-                "rail" => {
-                    let mut parts = value.split_whitespace();
-                    let Some(tool) = parts.next().and_then(|part| part.parse::<f32>().ok()) else {
-                        continue;
-                    };
-                    let Some(layers) = parts.next().and_then(|part| part.parse::<f32>().ok())
-                    else {
-                        continue;
-                    };
-                    if tool.is_finite() && layers.is_finite() && tool > 0.0 && layers > 0.0 {
-                        let sum = tool + layers;
-                        settings.rail = [tool / sum, layers / sum];
-                    }
-                }
-                "bind" => {
-                    let Some((id, shortcut)) = value.split_once(' ') else {
-                        continue;
-                    };
-                    let Some(command) = Command::from_id(id.trim()) else {
-                        continue;
-                    };
-                    if !command.rebindable() {
-                        continue;
-                    }
-                    if let Some(shortcut) = parse_shortcut(shortcut.trim()) {
-                        let _ = settings.assign(command, shortcut);
-                    }
-                }
-                _ => {}
+            if let Some((key, value)) = line.split_once(' ') {
+                settings.parse_line(key, value.trim());
             }
         }
         settings
+    }
+
+    fn parse_line(&mut self, key: &str, value: &str) {
+        match key {
+            "quality" => {
+                if let Ok(quality) = value.parse::<u8>() {
+                    self.quality = quality.min(QUALITY_MAX);
+                }
+            }
+            "format" => match value {
+                "jpeg" | "jpg" => self.format = ExportFormat::Jpeg,
+                "png" => self.format = ExportFormat::Png,
+                _ => {}
+            },
+            "folder" => {
+                if !value.is_empty() {
+                    self.folder = Some(PathBuf::from(value));
+                }
+            }
+            "rail" => {
+                if let Some(rail) = parse_rail(value) {
+                    self.rail = rail;
+                }
+            }
+            "bind" => self.parse_bind(value),
+            _ => {}
+        }
+    }
+
+    fn parse_bind(&mut self, value: &str) {
+        let Some((id, shortcut)) = value.split_once(' ') else {
+            return;
+        };
+        let Some(command) = Command::from_id(id.trim()) else {
+            return;
+        };
+        if !command.rebindable() {
+            return;
+        }
+        if let Some(shortcut) = parse_shortcut(shortcut.trim()) {
+            let _ = self.assign(command, shortcut);
+        }
     }
 
     fn encode(&self) -> String {
@@ -372,6 +364,16 @@ pub fn shortcut_rank(shortcut: KeyboardShortcut) -> u8 {
 #[must_use]
 pub fn redo_alias() -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)
+}
+
+fn parse_rail(value: &str) -> Option<[f32; 2]> {
+    let mut parts = value.split_whitespace();
+    let tool = parts.next()?.parse::<f32>().ok()?;
+    let layers = parts.next()?.parse::<f32>().ok()?;
+    (tool.is_finite() && layers.is_finite() && tool > 0.0 && layers > 0.0).then(|| {
+        let sum = tool + layers;
+        [tool / sum, layers / sum]
+    })
 }
 
 fn encode_shortcut(shortcut: KeyboardShortcut) -> String {

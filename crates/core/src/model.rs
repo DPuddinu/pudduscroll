@@ -313,6 +313,19 @@ fn place_crop(x: f32, y: f32, w: f32, h: f32) -> Crop {
     }
 }
 
+fn locked_axis(origin_start: f32, origin_len: f32, pointer: f32, forward: bool) -> (f32, f32, f32) {
+    if forward {
+        (origin_start, 1.0 - origin_start, pointer - origin_start)
+    } else {
+        let anchor = origin_start + origin_len;
+        (anchor, anchor, anchor - pointer)
+    }
+}
+
+fn anchor_start(anchor: f32, span: f32, forward: bool) -> f32 {
+    if forward { anchor } else { anchor - span }
+}
+
 fn resize_locked_edge(
     origin: Crop,
     handle: Handle,
@@ -322,48 +335,18 @@ fn resize_locked_edge(
 ) -> Crop {
     match handle {
         Handle::E | Handle::W => {
-            let move_right = handle == Handle::E;
-            let anchor = if move_right {
-                origin.x
-            } else {
-                origin.x + origin.w
-            };
-            let max_w = if move_right { 1.0 - anchor } else { anchor };
-            let raw = if move_right {
-                pointer_x - anchor
-            } else {
-                anchor - pointer_x
-            };
+            let forward = handle == Handle::E;
+            let (anchor, max_w, raw) = locked_axis(origin.x, origin.w, pointer_x, forward);
             let cy = origin.y + origin.h * 0.5;
             let (w, h) = clamp_locked_size(raw, ratio, max_w, axis_room(cy));
-            place_crop(
-                if move_right { anchor } else { anchor - w },
-                cy - h * 0.5,
-                w,
-                h,
-            )
+            place_crop(anchor_start(anchor, w, forward), cy - h * 0.5, w, h)
         }
         Handle::S | Handle::N => {
-            let move_down = handle == Handle::S;
-            let anchor = if move_down {
-                origin.y
-            } else {
-                origin.y + origin.h
-            };
-            let max_h = if move_down { 1.0 - anchor } else { anchor };
-            let raw = if move_down {
-                pointer_y - anchor
-            } else {
-                anchor - pointer_y
-            };
+            let forward = handle == Handle::S;
+            let (anchor, max_h, raw) = locked_axis(origin.y, origin.h, pointer_y, forward);
             let cx = origin.x + origin.w * 0.5;
             let (w, h) = clamp_locked_size(raw * ratio, ratio, axis_room(cx), max_h);
-            place_crop(
-                cx - w * 0.5,
-                if move_down { anchor } else { anchor - h },
-                w,
-                h,
-            )
+            place_crop(cx - w * 0.5, anchor_start(anchor, h, forward), w, h)
         }
         Handle::Ne | Handle::Nw | Handle::Se | Handle::Sw => origin,
     }
@@ -653,6 +636,32 @@ pub fn snap_edited_frame_resize(
     }
 }
 
+fn snapped_axis_span(
+    start: f32,
+    len: f32,
+    anchor_start_edge: bool,
+    step: f32,
+    min: f32,
+) -> (f32, f32) {
+    let anchor = if anchor_start_edge {
+        start
+    } else {
+        start + len
+    };
+    let moving = if anchor_start_edge {
+        start + len
+    } else {
+        start
+    };
+    let snapped = snap_scalar(moving, step);
+    let span = if anchor_start_edge {
+        (snapped - anchor).max(min)
+    } else {
+        (anchor - snapped).max(min)
+    };
+    (anchor, span)
+}
+
 fn snap_resize_corner(
     handle: Handle,
     x: f32,
@@ -664,37 +673,24 @@ fn snap_resize_corner(
 ) -> (f32, f32, f32) {
     let anchor_left = matches!(handle, Handle::Se | Handle::Ne);
     let anchor_top = matches!(handle, Handle::Sw | Handle::Se);
-    let ax = if anchor_left { x } else { x + w };
-    let ay = if anchor_top { y } else { y + h };
-    let moving_x = if anchor_left { x + w } else { x };
-    let moving_y = if anchor_top { y + h } else { y };
-    let snapped_x = snap_scalar(moving_x, step);
-    let snapped_y = snap_scalar(moving_y, step);
-    let width_from_x = if anchor_left {
-        (snapped_x - ax).max(MIN_WIDTH)
-    } else {
-        (ax - snapped_x).max(MIN_WIDTH)
-    };
+    let (ax, width_from_x) = snapped_axis_span(x, w, anchor_left, step, MIN_WIDTH);
     let height_from_x = width_from_x * aspect;
     let delta_x = (width_from_x - w, height_from_x - h);
-    let height_from_y = if anchor_top {
-        (snapped_y - ay).max(MIN_WIDTH * aspect)
-    } else {
-        (ay - snapped_y).max(MIN_WIDTH * aspect)
-    };
+    let (ay, height_from_y) = snapped_axis_span(y, h, anchor_top, step, MIN_WIDTH * aspect);
     let width_from_y = height_from_y / aspect;
     let delta_y = (width_from_y - w, height_from_y - h);
     let x_dist = delta_x.0 * delta_x.0 + delta_x.1 * delta_x.1;
     let y_dist = delta_y.0 * delta_y.0 + delta_y.1 * delta_y.1;
-    if x_dist <= y_dist {
-        let nx = if anchor_left { ax } else { ax - width_from_x };
-        let ny = if anchor_top { ay } else { ay - height_from_x };
-        (nx, ny, width_from_x)
+    let (final_w, final_h) = if x_dist <= y_dist {
+        (width_from_x, height_from_x)
     } else {
-        let nx = if anchor_left { ax } else { ax - width_from_y };
-        let ny = if anchor_top { ay } else { ay - height_from_y };
-        (nx, ny, width_from_y)
-    }
+        (width_from_y, height_from_y)
+    };
+    (
+        anchor_start(ax, final_w, anchor_left),
+        anchor_start(ay, final_h, anchor_top),
+        final_w,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -792,9 +788,7 @@ impl Document {
     }
 
     pub fn remove_photo(&mut self, id: PhotoId) -> bool {
-        let before = self.photos.len();
-        self.photos.retain(|photo| photo.id != id);
-        self.photos.len() != before
+        retain_removed(&mut self.photos, |photo| photo.id != id)
     }
 
     #[must_use]
@@ -911,9 +905,7 @@ impl Document {
 
     #[must_use]
     pub fn photos_front_to_back(&self) -> Vec<&Photo> {
-        let mut photos: Vec<&Photo> = self.photos.iter().collect();
-        photos.sort_by(|a, b| b.z.cmp(&a.z).then(b.id.0.cmp(&a.id.0)));
-        photos
+        ordered_front_to_back(&self.photos, |photo| (photo.z, photo.id.0))
     }
 
     #[must_use]
@@ -928,4 +920,16 @@ impl Document {
             .max_by_key(|photo| photo.z)
             .map(|photo| photo.id)
     }
+}
+
+pub(crate) fn retain_removed<T>(items: &mut Vec<T>, keep: impl FnMut(&T) -> bool) -> bool {
+    let before = items.len();
+    items.retain(keep);
+    items.len() != before
+}
+
+pub(crate) fn ordered_front_to_back<T>(items: &[T], key: impl Fn(&T) -> (i32, u64)) -> Vec<&T> {
+    let mut ordered: Vec<&T> = items.iter().collect();
+    ordered.sort_by_key(|item| std::cmp::Reverse(key(item)));
+    ordered
 }

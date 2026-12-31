@@ -77,20 +77,21 @@ impl<T> EditHistory<T> {
     }
 
     pub(super) fn take_undo(&mut self, current: T) -> Option<T> {
-        let previous = self.undo.pop()?;
-        self.redo.push(current);
-        trim(&mut self.redo, self.limit);
         self.open = None;
-        Some(previous)
+        transfer_step(&mut self.undo, &mut self.redo, self.limit, current)
     }
 
     pub(super) fn take_redo(&mut self, current: T) -> Option<T> {
-        let next = self.redo.pop()?;
-        self.undo.push(current);
-        trim(&mut self.undo, self.limit);
         self.open = None;
-        Some(next)
+        transfer_step(&mut self.redo, &mut self.undo, self.limit, current)
     }
+}
+
+fn transfer_step<T>(from: &mut Vec<T>, to: &mut Vec<T>, limit: usize, current: T) -> Option<T> {
+    let target = from.pop()?;
+    to.push(current);
+    trim(to, limit);
+    Some(target)
 }
 
 fn trim<T>(stack: &mut Vec<T>, limit: usize) {

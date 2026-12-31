@@ -9,6 +9,7 @@ run_checks() {
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
+	rust-doctor . --yes --staged --scope lines --blocking warning
 }
 
 case "$(uname -s)" in

@@ -1,37 +1,20 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender, TryRecvError};
-use std::time::Duration;
-
-use web_time::Instant;
+use std::sync::mpsc::{self, Sender};
 
 use eframe::egui;
-#[cfg(not(target_arch = "wasm32"))]
-use pudduscroll_core::existing_export_files;
-use pudduscroll_core::{
-    AspectRatio, ExportSettings, FrameId, FrameImages, Layout, decode_frame_images,
-    export_layout_canvases_with, layout_export_width,
-};
+use pudduscroll_core::{AspectRatio, FrameId, Layout};
+use web_time::Instant;
 
-use crate::host::PickedFile;
-#[cfg(target_arch = "wasm32")]
-use crate::library::pasted_image;
 use crate::library::{
-    Carousel, DEFAULT_GRID_CELLS, Library, SaveRequest, blob_from_bytes, carousel_package,
-    clamp_grid_cells, clipboard_has_image, clipboard_image, clipboard_image_stamp,
-    direct_image_url, library_directory, linked_image, load_blob, read_carousel_package,
-    write_snapshot,
+    DEFAULT_GRID_CELLS, Library, SaveRequest, clamp_grid_cells, library_directory, write_snapshot,
 };
 
-use super::draw::{
-    apply_style, carousel_preview_image, export_folder, save_folder, texture_from_preview,
-    zip_file_name,
-};
+use super::draw::apply_style;
 use super::history::{Edit, EditHistory, HISTORY_WINDOW, HistoryKind, photo_stamp};
 use super::{
-    Confirm, DEFAULT_EDITOR_ZOOM, DecodeTarget, EstimateMsg, EstimateUpdate, ExportUpdate,
-    IncomingPhoto, PendingUpload, PhotoAsset, PudduScrollApp, RailTool, Route, UNDO_LIMIT,
+    Confirm, DEFAULT_EDITOR_ZOOM, IncomingPhoto, PendingUpload, PudduScrollApp, RailTool, Route,
+    UNDO_LIMIT,
 };
 
 impl PudduScrollApp {
@@ -399,6 +382,15 @@ impl PudduScrollApp {
             Route::Home => return,
         }
         self.set_grid_cells(edit.grid_cells);
+        self.reset_transient_selection();
+        if self.current_photo_stamp() != before {
+            self.library.touch_images();
+            self.reload_assets(ctx);
+        }
+        self.note_geometry();
+    }
+
+    fn reset_transient_selection(&mut self) {
         let selected_ok = self.selected.is_some_and(|id| {
             self.layout()
                 .is_some_and(|layout| layout.frame(id).is_some())
@@ -412,11 +404,6 @@ impl PudduScrollApp {
         self.drag_origin = None;
         self.crop_session = None;
         self.crop_press = None;
-        if self.current_photo_stamp() != before {
-            self.library.touch_images();
-            self.reload_assets(ctx);
-        }
-        self.note_geometry();
     }
 
     fn current_photo_stamp(&self) -> Vec<(u64, usize)> {
@@ -431,657 +418,44 @@ impl PudduScrollApp {
             .unwrap_or_default()
     }
 
-    pub(super) fn undo_edit(&mut self, ctx: &egui::Context) {
+    fn step_history(&mut self, ctx: &egui::Context, redo: bool) {
         self.seal_drag();
         let Some(current) = self.capture_edit() else {
             return;
         };
-        let Some(previous) = self.history.take_undo(current) else {
+        let target = if redo {
+            self.history.take_redo(current)
+        } else {
+            self.history.take_undo(current)
+        };
+        let Some(target) = target else {
             return;
         };
         self.dismiss_undo_toasts();
-        self.restore_edit(previous, ctx);
-        self.status = "Undone".to_string();
+        self.restore_edit(target, ctx);
+        self.status = if redo { "Redone" } else { "Undone" }.to_string();
+    }
+
+    pub(super) fn undo_edit(&mut self, ctx: &egui::Context) {
+        self.step_history(ctx, false);
     }
 
     pub(super) fn redo_edit(&mut self, ctx: &egui::Context) {
-        self.seal_drag();
-        let Some(current) = self.capture_edit() else {
-            return;
-        };
-        let Some(next) = self.history.take_redo(current) else {
-            return;
-        };
-        self.dismiss_undo_toasts();
-        self.restore_edit(next, ctx);
-        self.status = "Redone".to_string();
+        self.step_history(ctx, true);
     }
+}
 
-    pub(super) fn schedule_estimate(&mut self) {
-        self.estimate_after = Some(Instant::now() + Duration::from_millis(280));
-        self.estimate_label.clear();
-        self.estimate_done = 0;
-    }
-
-    pub(super) fn open_export(&mut self) {
-        self.preview_index = 0;
-        self.preview_texture = None;
-        self.preview_key = None;
-        self.preview_job = None;
-        self.export_open = true;
-        self.schedule_estimate();
-    }
-
-    pub(super) fn proxy_map(&self) -> FrameImages {
-        let Route::Carousel(id) = self.route else {
-            return FrameImages::new();
-        };
-        let Some(carousel) = self
-            .library
-            .carousels
-            .iter()
-            .find(|carousel| carousel.id == id)
-        else {
-            return FrameImages::new();
-        };
-        carousel
-            .photos
-            .iter()
-            .map(|(frame_id, blob)| (*frame_id, blob.screen()))
-            .collect()
-    }
-
-    fn original_bytes(&self) -> HashMap<FrameId, Arc<[u8]>> {
-        let Route::Carousel(id) = self.route else {
-            return HashMap::new();
-        };
-        let Some(carousel) = self
-            .library
-            .carousels
-            .iter()
-            .find(|carousel| carousel.id == id)
-        else {
-            return HashMap::new();
-        };
-        carousel
-            .photos
-            .iter()
-            .map(|(frame_id, blob)| (*frame_id, Arc::clone(&blob.bytes)))
-            .collect()
-    }
-
-    pub(super) fn poll_jobs(&mut self, ctx: &egui::Context) {
-        #[cfg(target_arch = "wasm32")]
-        drive_saver();
-        if let Some(error) = crate::disk::take_error() {
-            self.toast(error);
-        }
-        while let Ok(message) = self.photo_rx.try_recv() {
-            self.apply_incoming(message);
-        }
-        let estimate_msg = self.poll_estimate();
-        if let Some(msg) = estimate_msg {
-            if msg.geometry == self.geometry_revision
-                && msg.quality == self.settings.quality
-                && msg.format == self.settings.format
-            {
-                match msg.result {
-                    Ok(canvases) => {
-                        let bytes: usize = canvases.iter().map(|canvas| canvas.bytes.len()).sum();
-                        self.estimate_mb = Some(bytes as f64 / 1_048_576.0);
-                        self.estimate_for = Some((msg.geometry, msg.quality, msg.format));
-                        self.estimate_canvases = Some(canvases);
-                    }
-                    Err(error) => {
-                        self.toast(error);
-                        self.estimate_mb = None;
-                        self.estimate_canvases = None;
-                    }
-                }
-            }
-        }
-        let estimate_current = self.estimate_for
-            == Some((
-                self.geometry_revision,
-                self.settings.quality,
-                self.settings.format,
-            ));
-        if self.export_open && self.estimate_rx.is_none() && !estimate_current {
-            match self.estimate_after {
-                Some(at) if Instant::now() >= at => self.spawn_estimate(),
-                Some(at) => {
-                    ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
-                }
-                None => {
-                    self.schedule_estimate();
-                    ctx.request_repaint_after(Duration::from_millis(280));
-                }
-            }
-        }
-        self.poll_export();
-        self.poll_update(ctx);
-        self.upload_one(ctx);
-        if !self.library_ready || self.photos_busy() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.estimate_rx.is_some() || self.export_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
-    }
-
-    fn poll_update(&mut self, ctx: &egui::Context) {
-        let (events, waiting) = self.drain_update();
-        let mut close = false;
-        for event in events {
-            match event {
-                crate::update::Event::Available(offer) => {
-                    self.update_offer = Some(offer);
-                }
-                crate::update::Event::Installing(version) => {
-                    self.update_offer = None;
-                    self.status = format!("Updating to {version}…");
-                    self.toast(format!("Updating to {version}…"));
-                }
-                crate::update::Event::Restart => close = true,
-                crate::update::Event::Failed(message) => {
-                    if self.status.starts_with("Updating to ") {
-                        self.status.clear();
-                    }
-                    self.toast(message);
-                    self.update_rx = None;
-                }
-            }
-        }
-        if close {
-            self.update_rx = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if waiting && self.update_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-    }
-
-    pub(super) fn begin_update(&mut self) {
-        let Some(offer) = self.update_offer.take() else {
-            return;
-        };
-        self.update_rx = Some(crate::update::apply(offer));
-    }
-
-    fn drain_update(&mut self) -> (Vec<crate::update::Event>, bool) {
-        let mut events = Vec::new();
-        let mut waiting = false;
-        let mut closed = false;
-        if let Some(rx) = &self.update_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(event) => events.push(event),
-                    Err(TryRecvError::Empty) => {
-                        waiting = true;
-                        break;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if closed {
-            self.update_rx = None;
-        }
-        (events, waiting)
-    }
-
-    fn poll_estimate(&mut self) -> Option<EstimateMsg> {
-        let (updates, closed) = self.drain_estimate();
-        let mut ready = None;
-        for update in updates {
-            match update {
-                EstimateUpdate::Decoding { done, total } => {
-                    self.estimate_label = format!("Decoding {done} of {total}");
-                }
-                EstimateUpdate::Slide { done, total } => {
-                    if done >= self.estimate_done {
-                        self.estimate_done = done;
-                        self.estimate_label = if done == 0 {
-                            if total == 1 {
-                                "Estimating 1 slide".to_string()
-                            } else {
-                                format!("Estimating {total} slides")
-                            }
-                        } else {
-                            format!("Estimating {done} of {total}")
-                        };
-                    }
-                }
-                EstimateUpdate::Ready(msg) => ready = Some(msg),
-            }
-        }
-        if closed || ready.is_some() {
-            self.estimate_rx = None;
-            if ready.is_some() {
-                self.estimate_label.clear();
-            }
-        }
-        ready
-    }
-
-    fn drain_estimate(&self) -> (Vec<EstimateUpdate>, bool) {
-        let Some(rx) = &self.estimate_rx else {
-            return (Vec::new(), false);
-        };
-        let mut updates = Vec::new();
-        loop {
-            match rx.try_recv() {
-                Ok(update) => updates.push(update),
-                Err(mpsc::TryRecvError::Empty) => return (updates, false),
-                Err(mpsc::TryRecvError::Disconnected) => return (updates, true),
-            }
-        }
-    }
-
-    fn poll_export(&mut self) {
-        let (updates, closed) = self.drain_export();
-        let mut finished = None;
-        for update in updates {
-            match update {
-                ExportUpdate::Decoding { done, total } => {
-                    self.status = format!("Decoding {done} of {total}");
-                }
-                ExportUpdate::Exporting { done, total } => {
-                    if done >= self.export_done {
-                        self.export_done = done;
-                        self.status = if done == 0 {
-                            if total == 1 {
-                                "Exporting 1 slide".to_string()
-                            } else {
-                                format!("Exporting {total} slides")
-                            }
-                        } else {
-                            format!("Exporting {done} of {total}")
-                        };
-                    }
-                }
-                ExportUpdate::Saving => {
-                    self.status = "Saving…".to_string();
-                }
-                ExportUpdate::Finished(result) => finished = Some(result),
-            }
-        }
-        if closed && finished.is_none() {
-            finished = Some(Err("Export stopped before it finished.".to_string()));
-        }
-        if let Some(result) = finished {
-            self.export_rx = None;
-            self.exporting = false;
-            match result {
-                Ok(message) => self.status = message,
-                Err(error) => {
-                    self.status.clear();
-                    self.toast(error);
-                }
-            }
-        }
-    }
-
-    fn drain_export(&self) -> (Vec<ExportUpdate>, bool) {
-        let Some(rx) = &self.export_rx else {
-            return (Vec::new(), false);
-        };
-        let mut updates = Vec::new();
-        loop {
-            match rx.try_recv() {
-                Ok(update) => updates.push(update),
-                Err(mpsc::TryRecvError::Empty) => return (updates, false),
-                Err(mpsc::TryRecvError::Disconnected) => return (updates, true),
-            }
-        }
-    }
-
-    pub(super) fn photos_busy(&self) -> bool {
-        !self.library_ready
-            || !self.loading.is_empty()
-            || !self.cover_pending.is_empty()
-            || self.preview_job.is_some()
-            || !self.pending_uploads.is_empty()
-    }
-
-    pub(super) fn next_token(&mut self) -> u64 {
-        self.load_token = self.load_token.wrapping_add(1);
-        self.load_token
-    }
-
-    pub(super) fn forget_load(&mut self, id: FrameId) {
-        if let Route::Carousel(carousel_id) = self.route {
-            self.loading.remove(&(carousel_id, id));
-        }
-    }
-
-    pub(super) fn apply_incoming(&mut self, message: IncomingPhoto) {
-        match message {
-            IncomingPhoto::Library(result) => self.apply_library(result),
-            IncomingPhoto::Chosen { target, picked } => self.apply_chosen(target, picked),
-            IncomingPhoto::Decoded {
-                token,
-                target,
-                result,
-            } => self.apply_decoded(token, target, result),
-            IncomingPhoto::PhonePreview {
-                revision,
-                index,
-                image,
-            } => {
-                if self.preview_job == Some((revision, index)) {
-                    self.pending_uploads.push_back(PendingUpload::Phone {
-                        revision,
-                        index,
-                        image,
-                    });
-                }
-            }
-            IncomingPhoto::Saved { generation, result } => match result {
-                Ok(()) => self.library.stored_generation(generation),
-                Err(error) => self.toast(error),
-            },
-            IncomingPhoto::Shared(result) => {
-                self.sharing = false;
-                match result {
-                    Ok(message) => self.status = message,
-                    Err(error) => {
-                        self.status.clear();
-                        self.toast(error);
-                    }
-                }
-            }
-            IncomingPhoto::Imported(result) => {
-                self.importing = false;
-                let Some(result) = result else {
-                    self.status.clear();
-                    return;
-                };
-                match result {
-                    Ok(carousel) => {
-                        let name = carousel.name.clone();
-                        self.library.import_carousel(carousel);
-                        self.note_geometry();
-                        self.status = format!("{name} imported");
-                    }
-                    Err(error) => {
-                        self.status.clear();
-                        self.toast(error);
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_library(&mut self, result: Result<Library, String>) {
-        if self.library_ready {
-            return;
-        }
-        match result {
-            Ok(library) => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.settings = crate::settings::AppSettings::load();
-                    self.rail_weights = self.settings.rail;
-                }
-                self.library = library;
-                self.can_store = true;
-            }
-            Err(error) => {
-                self.can_store = false;
-                self.toast_persist(error);
-            }
-        }
-        self.library_ready = true;
-    }
-
-    fn apply_chosen(&mut self, target: DecodeTarget, picked: PickedFile) {
-        let token = self.next_token();
-        let (carousel_id, frame_id) = match target {
-            DecodeTarget::Frame {
-                carousel_id,
-                frame_id,
-            }
-            | DecodeTarget::DiskFrame {
-                carousel_id,
-                frame_id,
-            } => (carousel_id, frame_id),
-        };
-        if self.loading.contains_key(&(carousel_id, frame_id)) {
-            return;
-        }
-        self.loading.insert((carousel_id, frame_id), token);
-        self.status = "Loading photo…".to_string();
-        let tx = self.photo_tx.clone();
-        crate::host::spawn(move || {
-            let result = match picked {
-                PickedFile::Path(path) => load_blob(&path),
-                PickedFile::Bytes { name, bytes } => blob_from_bytes(&name, bytes),
-            };
-            let _ = tx.send(IncomingPhoto::Decoded {
-                token,
-                target,
-                result,
-            });
-        });
-    }
-
-    pub(super) fn apply_decoded(
-        &mut self,
-        token: u64,
-        target: DecodeTarget,
-        result: Result<crate::library::Blob, String>,
-    ) {
-        match target {
-            DecodeTarget::Frame {
-                carousel_id,
-                frame_id,
-            } => {
-                if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
-                    return;
-                }
-                match result {
-                    Ok(blob) => {
-                        let placed = self.finish_frame_photo(carousel_id, frame_id, token, blob);
-                        if !placed {
-                            self.loading.remove(&(carousel_id, frame_id));
-                        }
-                        self.finish_paste_job(token, frame_id, placed);
-                    }
-                    Err(error) => {
-                        self.loading.remove(&(carousel_id, frame_id));
-                        self.status.clear();
-                        self.toast(error);
-                        self.finish_paste_job(token, frame_id, false);
-                    }
-                }
-            }
-            DecodeTarget::DiskFrame {
-                carousel_id,
-                frame_id,
-            } => {
-                if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
-                    return;
-                }
-                match result {
-                    Ok(blob) => {
-                        if !self.finish_disk_photo(carousel_id, frame_id, token, blob) {
-                            self.loading.remove(&(carousel_id, frame_id));
-                        }
-                    }
-                    Err(error) => {
-                        self.loading.remove(&(carousel_id, frame_id));
-                        self.status.clear();
-                        self.toast(error);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn finish_frame_photo(
-        &mut self,
-        carousel_id: u64,
-        frame_id: FrameId,
-        token: u64,
-        blob: crate::library::Blob,
-    ) -> bool {
-        let exists = self.library.carousels.iter().any(|carousel| {
-            carousel.id == carousel_id && carousel.layout.frame(frame_id).is_some()
-        });
-        if !exists {
-            return false;
-        }
-        let name = blob.name.clone();
-        let proxy = blob.screen();
-        self.checkpoint();
-        self.library.set_photo(carousel_id, frame_id, blob);
-        let queued = self.route == Route::Carousel(carousel_id);
-        if queued {
-            self.pending_uploads.push_back(PendingUpload::Frame {
-                carousel_id,
-                frame_id,
-                token,
-                name: name.clone(),
-                proxy,
-            });
-            self.selected = Some(frame_id);
-        }
-        self.status = format!("{name} added");
-        self.note_geometry();
-        queued
-    }
-
-    fn finish_disk_photo(
-        &mut self,
-        carousel_id: u64,
-        frame_id: FrameId,
-        token: u64,
-        blob: crate::library::Blob,
-    ) -> bool {
-        let Some(carousel) = self
-            .library
-            .carousels
-            .iter_mut()
-            .find(|carousel| carousel.id == carousel_id)
-        else {
-            return false;
-        };
-        if carousel.layout.frame(frame_id).is_none() {
-            return false;
-        }
-        let name = blob.name.clone();
-        let proxy = blob.screen();
-        carousel.photos.insert(frame_id, blob);
-        if self.route != Route::Carousel(carousel_id) {
-            return false;
-        }
-        self.pending_uploads.push_back(PendingUpload::Frame {
-            carousel_id,
-            frame_id,
-            token,
-            name,
-            proxy,
-        });
-        true
-    }
-
-    pub(super) fn queue_cover(&mut self, template_id: u64, proxy: Arc<image::RgbaImage>) {
-        let token = self.next_token();
-        self.cover_pending.insert(template_id, token);
-        self.pending_uploads.push_back(PendingUpload::Cover {
-            template_id,
-            token,
-            proxy,
-        });
-    }
-
-    pub(super) fn spawn_estimate(&mut self) {
-        self.estimate_after = None;
-        self.estimate_done = 0;
-        self.estimate_label.clear();
-        let Some(layout) = self.layout().cloned() else {
-            return;
-        };
-        let encoded = self.original_bytes();
-        let quality = self.settings.quality;
-        let format = self.settings.format;
-        let geometry = self.geometry_revision;
-        let (tx, rx) = mpsc::channel();
-        let progress = tx.clone();
-        crate::host::spawn(move || {
-            let result = decode_frame_images(&encoded, &|done, total| {
-                let _ = progress.send(EstimateUpdate::Decoding { done, total });
-            })
-            .and_then(|images| {
-                let slides = progress.clone();
-                let _ = slides.send(EstimateUpdate::Slide {
-                    done: 0,
-                    total: layout.canvas_count,
-                });
-                export_layout_canvases_with(
-                    &layout,
-                    &images,
-                    ExportSettings {
-                        width: layout_export_width(&layout),
-                        quality,
-                        format,
-                    },
-                    &|done, total| {
-                        let _ = slides.send(EstimateUpdate::Slide { done, total });
-                    },
-                )
-                .map(Arc::from)
-            })
-            .map_err(|error| error.to_string());
-            let _ = tx.send(EstimateUpdate::Ready(EstimateMsg {
-                geometry,
-                quality,
-                format,
-                result,
-            }));
-        });
-        self.estimate_rx = Some(rx);
-    }
-
+impl PudduScrollApp {
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.capture_rebind(ctx) {
+        if self.capture_rebind(ctx) || self.overwrite_dir.is_some() || self.confirm.is_some() {
             return;
         }
-        if self.overwrite_dir.is_some() || self.confirm.is_some() {
+        if self.handle_crop_keys(ctx) {
             return;
         }
-        if self.crop_session.is_some() && !self.export_open {
-            let (enter, escape) = ctx.input_mut(|input| {
-                (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                )
-            });
-            if enter {
-                self.commit_crop_session();
-                return;
-            }
-            if escape {
-                self.crop_session = None;
-                self.status = "Crop canceled".to_string();
-                return;
-            }
-        }
-        let paste = matches!(self.route, Route::Carousel(_))
-            && self.selected.is_some()
-            && self.crop_session.is_none()
-            && !self.export_open
-            && !self.link_open
-            && !self.create_open
-            && !self.settings_open
-            && !ctx.text_edit_focused();
         let (paste_hit, pasted) =
             ctx.input_mut(|input| take_paste(input, self.paste_stamp.is_some()));
-        if paste && paste_hit {
+        if self.can_paste_frame(ctx) && paste_hit {
             self.paste_hit(ctx, pasted);
             return;
         }
@@ -1094,9 +468,45 @@ impl PudduScrollApp {
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
             });
         }
-        if ran || !self.export_open {
-            return;
+        if !ran && self.export_open {
+            self.step_export_preview_keys(ctx);
         }
+    }
+
+    fn handle_crop_keys(&mut self, ctx: &egui::Context) -> bool {
+        if self.crop_session.is_none() || self.export_open {
+            return false;
+        }
+        let (enter, escape) = ctx.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        if enter {
+            self.commit_crop_session();
+            return true;
+        }
+        if escape {
+            self.crop_session = None;
+            self.status = "Crop canceled".to_string();
+            return true;
+        }
+        false
+    }
+
+    fn can_paste_frame(&self, ctx: &egui::Context) -> bool {
+        matches!(self.route, Route::Carousel(_))
+            && self.selected.is_some()
+            && self.crop_session.is_none()
+            && !self.export_open
+            && !self.link_open
+            && !self.create_open
+            && !self.settings_open
+            && !ctx.text_edit_focused()
+    }
+
+    fn step_export_preview_keys(&mut self, ctx: &egui::Context) {
         let Some((_, count)) = self.metrics() else {
             return;
         };
@@ -1131,437 +541,6 @@ impl PudduScrollApp {
         }
         if let Some(chosen) = self.removable_canvases() {
             self.confirm = Some(Confirm::RemoveCanvases(chosen));
-        }
-    }
-
-    fn upload_one(&mut self, ctx: &egui::Context) {
-        while let Some(pending) = self.pending_uploads.pop_front() {
-            if self.apply_upload(ctx, pending) {
-                return;
-            }
-        }
-    }
-
-    fn apply_upload(&mut self, ctx: &egui::Context, pending: PendingUpload) -> bool {
-        match pending {
-            PendingUpload::Frame {
-                carousel_id,
-                frame_id,
-                token,
-                name,
-                proxy,
-            } => {
-                if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
-                    return false;
-                }
-                if self.route != Route::Carousel(carousel_id) {
-                    self.loading.remove(&(carousel_id, frame_id));
-                    return false;
-                }
-                let texture = texture_from_preview(ctx, &name, &proxy);
-                self.assets.insert(frame_id, PhotoAsset { texture });
-                self.loading.remove(&(carousel_id, frame_id));
-                true
-            }
-            PendingUpload::Cover {
-                template_id,
-                token,
-                proxy,
-            } => {
-                if self.cover_pending.get(&template_id) != Some(&token) {
-                    return false;
-                }
-                let present = self
-                    .library
-                    .templates
-                    .iter()
-                    .any(|template| template.id == template_id)
-                    || self
-                        .library
-                        .carousels
-                        .iter()
-                        .any(|carousel| carousel.id == template_id);
-                if present {
-                    self.cover_textures.insert(
-                        template_id,
-                        texture_from_preview(ctx, format!("cover-{template_id}"), &proxy),
-                    );
-                }
-                self.cover_pending.remove(&template_id);
-                present
-            }
-            PendingUpload::Phone {
-                revision,
-                index,
-                image,
-            } => {
-                let current = self.preview_job == Some((revision, index));
-                if !self.export_open
-                    || self.geometry_revision != revision
-                    || self.preview_index != index
-                {
-                    if current {
-                        self.preview_job = None;
-                    }
-                    return false;
-                }
-                self.preview_texture = Some(texture_from_preview(
-                    ctx,
-                    format!("preview-{revision}-{index}"),
-                    &image,
-                ));
-                self.preview_key = Some((revision, index));
-                self.preview_job = None;
-                true
-            }
-        }
-    }
-
-    pub(super) fn reload_assets(&mut self, ctx: &egui::Context) {
-        self.assets.clear();
-        self.pending_uploads
-            .retain(|pending| !matches!(pending, PendingUpload::Frame { .. }));
-        let Route::Carousel(carousel_id) = self.route else {
-            return;
-        };
-        let Some(carousel) = self
-            .library
-            .carousels
-            .iter()
-            .find(|carousel| carousel.id == carousel_id)
-        else {
-            return;
-        };
-        let loaded: Vec<(FrameId, String, Arc<image::RgbaImage>)> = carousel
-            .photos
-            .iter()
-            .map(|(frame_id, blob)| (*frame_id, blob.name.clone(), blob.screen()))
-            .collect();
-        let missing: Vec<(FrameId, crate::library::PhotoDisk, String)> = carousel
-            .disk
-            .iter()
-            .filter(|(frame_id, _)| !carousel.photos.contains_key(frame_id))
-            .map(|(frame_id, meta)| {
-                let name = carousel
-                    .layout
-                    .frame(*frame_id)
-                    .and_then(|frame| frame.photo.as_ref())
-                    .map_or_else(
-                        || format!("photo-{}", frame_id.0),
-                        |photo| photo.name.clone(),
-                    );
-                (*frame_id, meta.clone(), name)
-            })
-            .collect();
-        for (frame_id, name, proxy) in loaded {
-            if self.loading.contains_key(&(carousel_id, frame_id)) {
-                continue;
-            }
-            let token = self.next_token();
-            self.loading.insert((carousel_id, frame_id), token);
-            self.pending_uploads.push_back(PendingUpload::Frame {
-                carousel_id,
-                frame_id,
-                token,
-                name,
-                proxy,
-            });
-        }
-        for (frame_id, meta, name) in missing {
-            if self.loading.contains_key(&(carousel_id, frame_id)) {
-                continue;
-            }
-            let token = self.next_token();
-            self.loading.insert((carousel_id, frame_id), token);
-            let tx = self.photo_tx.clone();
-            crate::host::spawn(move || {
-                let result = crate::library::load_frame_photo(carousel_id, frame_id, &meta, &name);
-                let _ = tx.send(IncomingPhoto::Decoded {
-                    token,
-                    target: DecodeTarget::DiskFrame {
-                        carousel_id,
-                        frame_id,
-                    },
-                    result,
-                });
-            });
-        }
-        ctx.request_repaint();
-    }
-
-    pub(super) fn fill_frame(&mut self, ctx: &egui::Context, id: FrameId) {
-        let Route::Carousel(carousel_id) = self.route else {
-            return;
-        };
-        if self.loading.contains_key(&(carousel_id, id)) {
-            return;
-        }
-        self.pick_image(
-            ctx,
-            "Add photo",
-            DecodeTarget::Frame {
-                carousel_id,
-                frame_id: id,
-            },
-        );
-    }
-
-    pub(super) fn pick_image(
-        &mut self,
-        ctx: &egui::Context,
-        title: &'static str,
-        target: DecodeTarget,
-    ) {
-        let tx = self.photo_tx.clone();
-        let ctx = ctx.clone();
-        crate::host::pick_file(
-            title,
-            "Images",
-            &["png", "jpg", "jpeg", "webp"],
-            move |picked| {
-                if let Some(picked) = picked {
-                    let _ = tx.send(IncomingPhoto::Chosen { target, picked });
-                }
-                ctx.request_repaint();
-            },
-        );
-    }
-
-    pub(super) fn spawn_link(&mut self, ctx: &egui::Context, frame_id: FrameId, url: String) {
-        let Route::Carousel(carousel_id) = self.route else {
-            return;
-        };
-        if self.loading.contains_key(&(carousel_id, frame_id)) {
-            return;
-        }
-        if let Err(error) = direct_image_url(&url) {
-            self.toast(error);
-            return;
-        }
-        let token = self.next_token();
-        self.loading.insert((carousel_id, frame_id), token);
-        self.status = "Loading photo…".to_string();
-        self.link_open = false;
-        let tx = self.photo_tx.clone();
-        let ctx = ctx.clone();
-        crate::host::fetch(url.clone(), move |bytes| {
-            let result = bytes.and_then(|bytes| linked_image(&url, bytes));
-            let _ = tx.send(IncomingPhoto::Decoded {
-                token,
-                target: DecodeTarget::Frame {
-                    carousel_id,
-                    frame_id,
-                },
-                result,
-            });
-            ctx.request_repaint();
-        });
-    }
-
-    pub(super) fn share_carousel(&mut self) {
-        let Route::Carousel(id) = self.route else {
-            return;
-        };
-        if self.sharing {
-            return;
-        }
-        let Some(carousel) = self
-            .library
-            .carousels
-            .iter()
-            .find(|carousel| carousel.id == id)
-        else {
-            return;
-        };
-        let packaged = Carousel {
-            id: carousel.id,
-            name: carousel.name.clone(),
-            layout: carousel.layout.clone(),
-            photos: carousel.photos.clone(),
-            disk: carousel.disk.clone(),
-            cover: carousel.cover.clone(),
-            grid_cells: carousel.grid_cells,
-            snapshots: carousel.snapshots.clone(),
-        };
-        let file_name = zip_file_name(&packaged.name);
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.sharing = true;
-            self.status = "Sharing…".to_string();
-            let tx = self.photo_tx.clone();
-            crate::host::spawn(move || {
-                let result = carousel_package(&packaged).and_then(|bytes| {
-                    crate::host::download(&file_name, &bytes)?;
-                    Ok(format!("Downloaded {file_name}"))
-                });
-                let _ = tx.send(IncomingPhoto::Shared(result));
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let Some(path) =
-                crate::host::save_path("Share carousel", "Carousel", &["zip"], &file_name)
-            else {
-                return;
-            };
-            self.sharing = true;
-            self.status = "Sharing…".to_string();
-            let tx = self.photo_tx.clone();
-            crate::host::spawn(move || {
-                let result = carousel_package(&packaged)
-                    .and_then(|bytes| {
-                        std::fs::write(&path, bytes).map_err(|error| error.to_string())
-                    })
-                    .map(|()| format!("Shared {}", path.display()));
-                let _ = tx.send(IncomingPhoto::Shared(result));
-            });
-        }
-    }
-
-    pub(super) fn import_package(&mut self) {
-        if self.importing {
-            return;
-        }
-        self.importing = true;
-        self.status = "Importing…".to_string();
-        let tx = self.photo_tx.clone();
-        crate::host::pick_file("Import carousel", "Carousel", &["zip"], move |picked| {
-            let Some(picked) = picked else {
-                let _ = tx.send(IncomingPhoto::Imported(None));
-                return;
-            };
-            let tx = tx.clone();
-            crate::host::spawn(move || {
-                let result = match picked {
-                    PickedFile::Path(path) => crate::disk::read(&path)
-                        .map_err(|error| format!("Could not read {}: {error}", path.display()))
-                        .and_then(|bytes| read_carousel_package(&bytes)),
-                    PickedFile::Bytes { bytes, .. } => read_carousel_package(&bytes),
-                };
-                let _ = tx.send(IncomingPhoto::Imported(Some(result)));
-            });
-        });
-    }
-
-    pub(super) fn refresh_paste_offer(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(false));
-        if cfg!(windows) {
-            self.paste_stamp = clipboard_image_stamp();
-        } else if focused && !self.paste_focused {
-            self.paste_look = self.paste_look.wrapping_add(1);
-            self.paste_stamp = clipboard_has_image().then_some(self.paste_look);
-        }
-        self.paste_focused = focused;
-    }
-
-    pub(super) fn paste_ready(&self) -> bool {
-        let Route::Carousel(carousel_id) = self.route else {
-            return false;
-        };
-        let Some(frame_id) = self.selected else {
-            return false;
-        };
-        if self.loading.contains_key(&(carousel_id, frame_id)) {
-            return false;
-        }
-        let Some(stamp) = self.paste_stamp else {
-            return false;
-        };
-        self.paste_mark != Some((stamp, frame_id))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn paste_hit(&mut self, ctx: &egui::Context, pasted: Option<Arc<egui::ColorImage>>) {
-        if let Some(image) = pasted {
-            self.paste_pixels(ctx, &image);
-        } else {
-            self.toast("Copy an image first");
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn paste_hit(&mut self, ctx: &egui::Context, _pasted: Option<Arc<egui::ColorImage>>) {
-        self.paste_clipboard(ctx);
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn paste_pixels(&mut self, ctx: &egui::Context, image: &egui::ColorImage) {
-        let Route::Carousel(carousel_id) = self.route else {
-            return;
-        };
-        let Some(frame_id) = self.selected else {
-            self.toast("Select a frame");
-            return;
-        };
-        if self.loading.contains_key(&(carousel_id, frame_id)) {
-            return;
-        }
-        let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
-        for pixel in &image.pixels {
-            rgba.extend_from_slice(&pixel.to_array());
-        }
-        let width = image.size[0];
-        let height = image.size[1];
-        let token = self.next_token();
-        self.loading.insert((carousel_id, frame_id), token);
-        self.paste_job = Some((token, self.paste_stamp.unwrap_or(0), frame_id));
-        self.status = "Pasting photo…".to_string();
-        let tx = self.photo_tx.clone();
-        crate::host::spawn(move || {
-            let result = pasted_image(width, height, &rgba);
-            let _ = tx.send(IncomingPhoto::Decoded {
-                token,
-                target: DecodeTarget::Frame {
-                    carousel_id,
-                    frame_id,
-                },
-                result,
-            });
-        });
-        ctx.request_repaint();
-    }
-
-    pub(super) fn paste_clipboard(&mut self, ctx: &egui::Context) {
-        let Route::Carousel(carousel_id) = self.route else {
-            return;
-        };
-        let Some(frame_id) = self.selected else {
-            self.toast("Select a frame");
-            return;
-        };
-        if self.loading.contains_key(&(carousel_id, frame_id)) {
-            return;
-        }
-        let token = self.next_token();
-        self.loading.insert((carousel_id, frame_id), token);
-        self.paste_job = Some((token, self.paste_stamp.unwrap_or(0), frame_id));
-        self.status = "Pasting photo…".to_string();
-        let tx = self.photo_tx.clone();
-        crate::host::spawn(move || {
-            let result = clipboard_image();
-            let _ = tx.send(IncomingPhoto::Decoded {
-                token,
-                target: DecodeTarget::Frame {
-                    carousel_id,
-                    frame_id,
-                },
-                result,
-            });
-        });
-        ctx.request_repaint();
-    }
-
-    fn finish_paste_job(&mut self, token: u64, frame_id: FrameId, placed: bool) {
-        let Some((job_token, _, job_frame)) = self.paste_job else {
-            return;
-        };
-        if job_token != token || job_frame != frame_id {
-            return;
-        }
-        self.paste_job = None;
-        if placed {
-            let stamp = self.paste_stamp.unwrap_or(0);
-            self.paste_mark = Some((stamp, frame_id));
         }
     }
 
@@ -1742,19 +721,7 @@ impl PudduScrollApp {
         {
             self.set_grid_cells(cells);
         }
-        let selected_ok = self.selected.is_some_and(|frame| {
-            self.layout()
-                .is_some_and(|layout| layout.frame(frame).is_some())
-        });
-        if !selected_ok {
-            self.selected = None;
-            self.edit_frame = false;
-        }
-        self.clamp_active_canvas();
-        self.drag = None;
-        self.drag_origin = None;
-        self.crop_session = None;
-        self.crop_press = None;
+        self.reset_transient_selection();
         self.reload_assets(ctx);
         self.note_geometry();
         self.status = "Snapshot applied".to_string();
@@ -1769,36 +736,6 @@ impl PudduScrollApp {
             self.status = "Snapshot deleted".to_string();
             self.persist();
         }
-    }
-
-    pub(super) fn refresh_open_carousel_cover(&mut self) {
-        let Route::Carousel(carousel_id) = self.route else {
-            return;
-        };
-        let Some(carousel) = self
-            .library
-            .carousels
-            .iter()
-            .find(|carousel| carousel.id == carousel_id)
-        else {
-            return;
-        };
-        if carousel.disk.is_empty() && carousel.photos.is_empty() {
-            return;
-        }
-        let layout = carousel.layout.clone();
-        let images: FrameImages = carousel
-            .photos
-            .iter()
-            .map(|(frame_id, blob)| (*frame_id, blob.screen()))
-            .collect();
-        let image = carousel_preview_image(&layout, &images);
-        let Ok(cover) = crate::library::blob_from_cover_image(&image) else {
-            return;
-        };
-        self.library.set_cover(carousel_id, cover);
-        self.cover_textures.remove(&carousel_id);
-        self.cover_pending.remove(&carousel_id);
     }
 
     pub(super) fn go_home(&mut self) {
@@ -1839,150 +776,6 @@ impl PudduScrollApp {
             )
         });
         self.plus_rects.clear();
-    }
-
-    pub(super) fn start_export(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.launch_download();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let Some(dir) = self.pick_export_folder() else {
-                return;
-            };
-            self.use_export_folder(dir);
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn export_saved_folder(&mut self) {
-        match self.settings.folder.clone() {
-            Some(dir) if dir.is_dir() => self.export_into(dir),
-            _ => {
-                self.settings.folder = None;
-                self.save_settings();
-                self.toast("Choose a folder");
-                self.start_export();
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn pick_export_folder(&self) -> Option<PathBuf> {
-        let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = &self.settings.folder
-            && dir.is_dir()
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        dialog.pick_folder()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn use_export_folder(&mut self, dir: PathBuf) {
-        if self.settings.folder.as_ref() != Some(&dir) {
-            self.settings.folder = Some(dir.clone());
-            self.save_settings();
-        }
-        self.export_into(dir);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn export_into(&mut self, dir: PathBuf) {
-        let name = self.item_name();
-        let Some(count) = self.layout().map(|layout| layout.canvas_count) else {
-            return;
-        };
-        let existing = existing_export_files(&dir, &name, self.settings.format, count);
-        if !existing.is_empty() {
-            self.overwrite_names = existing;
-            self.overwrite_dir = Some(dir);
-            return;
-        }
-        self.launch_export(dir);
-    }
-
-    pub(super) fn confirm_overwrite(&mut self) {
-        let Some(dir) = self.overwrite_dir.take() else {
-            return;
-        };
-        self.overwrite_names.clear();
-        self.launch_export(dir);
-    }
-
-    pub(super) fn cancel_overwrite(&mut self) {
-        self.overwrite_dir = None;
-        self.overwrite_names.clear();
-    }
-
-    fn launch_export(&mut self, dir: PathBuf) {
-        let name = self.item_name();
-        self.launch_job(move |encoded, format| save_folder(&dir, &name, encoded, format));
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn launch_download(&mut self) {
-        let name = self.item_name();
-        let file_name = zip_file_name(&name);
-        self.launch_job(move |encoded, format| {
-            let bytes = super::draw::zip_slides(&name, encoded, format)?;
-            crate::host::download(&file_name, &bytes)?;
-            Ok(format!("Downloaded {file_name}"))
-        });
-    }
-
-    fn launch_job(
-        &mut self,
-        finish: impl FnOnce(
-            &[pudduscroll_core::EncodedCanvas],
-            pudduscroll_core::ExportFormat,
-        ) -> Result<String, String>
-        + Send
-        + 'static,
-    ) {
-        let Some(layout) = self.layout().cloned() else {
-            return;
-        };
-        let quality = self.settings.quality;
-        let format = self.settings.format;
-        let (tx, rx) = mpsc::channel();
-        self.exporting = true;
-        self.export_done = 0;
-        self.status = "Exporting…".to_string();
-        self.export_rx = Some(rx);
-        let estimated = self
-            .estimate_canvases
-            .clone()
-            .filter(|_| self.estimate_for == Some((self.geometry_revision, quality, format)));
-        if let Some(canvases) = estimated {
-            crate::host::spawn(move || {
-                let _ = tx.send(ExportUpdate::Saving);
-                let _ = tx.send(ExportUpdate::Finished(finish(&canvases, format)));
-            });
-            return;
-        }
-        let encoded = self.original_bytes();
-        let progress = tx.clone();
-        crate::host::spawn(move || {
-            let outcome = (|| {
-                let images = decode_frame_images(&encoded, &|done, total| {
-                    let _ = progress.send(ExportUpdate::Decoding { done, total });
-                })
-                .map_err(|error| error.to_string())?;
-                let slides = progress.clone();
-                let _ = slides.send(ExportUpdate::Exporting {
-                    done: 0,
-                    total: layout.canvas_count,
-                });
-                let encoded = export_folder(&layout, &images, quality, format, &|done, total| {
-                    let _ = slides.send(ExportUpdate::Exporting { done, total });
-                })?;
-                let _ = progress.send(ExportUpdate::Saving);
-                finish(&encoded, format)
-            })();
-            let _ = tx.send(ExportUpdate::Finished(outcome));
-        });
     }
 }
 
@@ -2092,7 +885,7 @@ fn civil_from_days(days: i32) -> (i32, u32, u32) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn drive_saver() {
+pub(super) fn drive_saver() {
     let (pending, photo_tx) = {
         let mut inbox = SAVE_INBOX
             .lock()

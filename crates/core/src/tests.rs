@@ -1880,6 +1880,126 @@ fn quarter_turn_spins_the_frame_and_export_follows_the_quad() {
     assert!(spun_above[0] > 180, "{spun_above:?}");
 }
 
+#[test]
+fn flipping_a_photo_mirrors_rendered_pixels_horizontally_and_vertically() {
+    let mut layout = Layout::new(AspectRatio::SQUARE);
+    let id = layout.add_frame(0);
+    layout.fill_frame(id, "quad", 64, 64);
+    let mut image = RgbaImage::new(64, 64);
+    for (x, y, px) in image.enumerate_pixels_mut() {
+        *px = match (x < 32, y < 32) {
+            (true, true) => Rgba([220, 20, 20, 255]),
+            (false, true) => Rgba([20, 200, 20, 255]),
+            (true, false) => Rgba([20, 40, 220, 255]),
+            (false, false) => Rgba([230, 220, 20, 255]),
+        };
+    }
+    let mut images = FrameImages::new();
+    images.insert(id, Arc::new(image));
+
+    let base = render_layout(&layout, 0, &images, 64);
+    assert_eq!(pixel(&base, 12, 12), [220, 20, 20, 255]);
+    assert_eq!(pixel(&base, 52, 12), [20, 200, 20, 255]);
+    assert_eq!(pixel(&base, 12, 52), [20, 40, 220, 255]);
+    assert_eq!(pixel(&base, 52, 52), [230, 220, 20, 255]);
+
+    layout.flip_photo(id, Flip::Horizontal);
+    let horiz = render_layout(&layout, 0, &images, 64);
+    assert_eq!(pixel(&horiz, 12, 12), [20, 200, 20, 255]);
+    assert_eq!(pixel(&horiz, 52, 12), [220, 20, 20, 255]);
+    assert_eq!(pixel(&horiz, 12, 52), [230, 220, 20, 255]);
+    assert_eq!(pixel(&horiz, 52, 52), [20, 40, 220, 255]);
+
+    layout.flip_photo(id, Flip::Vertical);
+    let both = render_layout(&layout, 0, &images, 64);
+    assert_eq!(pixel(&both, 12, 12), [230, 220, 20, 255]);
+    assert_eq!(pixel(&both, 52, 12), [20, 40, 220, 255]);
+    assert_eq!(pixel(&both, 12, 52), [20, 200, 20, 255]);
+    assert_eq!(pixel(&both, 52, 52), [220, 20, 20, 255]);
+
+    layout.flip_photo(id, Flip::Horizontal);
+    layout.flip_photo(id, Flip::Vertical);
+    let restored = render_layout(&layout, 0, &images, 64);
+    assert_eq!(pixel(&restored, 12, 12), [220, 20, 20, 255]);
+    assert_eq!(pixel(&restored, 52, 52), [230, 220, 20, 255]);
+}
+
+#[test]
+fn flipping_a_rotated_or_panned_photo_mirrors_what_is_in_the_frame() {
+    let mut layout = Layout::new(AspectRatio::SQUARE);
+    layout.set_canvas_count(2);
+    let id = layout.add_frame(0);
+    layout.set_frame_rect(id, 0.0, 0.0, 2.0, 1.0);
+    layout.fill_frame(id, "wide", 80, 40);
+    let mut wide = RgbaImage::new(80, 40);
+    for (x, _, px) in wide.enumerate_pixels_mut() {
+        *px = if x < 40 {
+            Rgba([220, 20, 20, 255])
+        } else {
+            Rgba([20, 40, 220, 255])
+        };
+    }
+    let mut images = FrameImages::new();
+    images.insert(id, Arc::new(wide));
+    layout.flip_photo(id, Flip::Horizontal);
+    let left_canvas = render_layout(&layout, 0, &images, 40);
+    let right_canvas = render_layout(&layout, 1, &images, 40);
+    assert_eq!(pixel(&left_canvas, 20, 20), [20, 40, 220, 255]);
+    assert_eq!(pixel(&right_canvas, 20, 20), [220, 20, 20, 255]);
+
+    let mut panned = Layout::new(AspectRatio::SQUARE);
+    let pid = panned.add_frame(0);
+    panned.fill_frame(pid, "pan", 80, 40);
+    panned.set_pan(pid, 0.0, 0.5);
+    let mut bands = RgbaImage::new(80, 40);
+    for (x, _, px) in bands.enumerate_pixels_mut() {
+        *px = if x < 20 {
+            Rgba([220, 20, 20, 255])
+        } else if x < 40 {
+            Rgba([20, 200, 20, 255])
+        } else {
+            Rgba([20, 40, 220, 255])
+        };
+    }
+    let mut pan_images = FrameImages::new();
+    pan_images.insert(pid, Arc::new(bands));
+    let before = render_layout(&panned, 0, &pan_images, 40);
+    assert_eq!(pixel(&before, 8, 20), [220, 20, 20, 255]);
+    assert_eq!(pixel(&before, 32, 20), [20, 200, 20, 255]);
+    panned.flip_photo(pid, Flip::Horizontal);
+    let after = render_layout(&panned, 0, &pan_images, 40);
+    assert_eq!(pixel(&after, 8, 20), [20, 200, 20, 255]);
+    assert_eq!(pixel(&after, 32, 20), [220, 20, 20, 255]);
+
+    let mut rotated = Layout::new(AspectRatio::SQUARE);
+    let rid = rotated.add_frame(0);
+    rotated.fill_frame(rid, "rot", 64, 64);
+    let mut quad = RgbaImage::new(64, 64);
+    for (x, y, px) in quad.enumerate_pixels_mut() {
+        *px = match (x < 32, y < 32) {
+            (true, true) => Rgba([220, 20, 20, 255]),
+            (false, true) => Rgba([20, 200, 20, 255]),
+            (true, false) => Rgba([20, 40, 220, 255]),
+            (false, false) => Rgba([230, 220, 20, 255]),
+        };
+    }
+    let mut rot_images = FrameImages::new();
+    rot_images.insert(rid, Arc::new(quad));
+    rotated.turn_photo(rid, Turn::Clockwise);
+    let turned = render_layout(&rotated, 0, &rot_images, 64);
+    rotated.flip_photo(rid, Flip::Horizontal);
+    let turned_h = render_layout(&rotated, 0, &rot_images, 64);
+    assert_eq!(pixel(&turned_h, 12, 12), pixel(&turned, 51, 12));
+    assert_eq!(pixel(&turned_h, 51, 12), pixel(&turned, 12, 12));
+    assert_eq!(pixel(&turned_h, 12, 51), pixel(&turned, 51, 51));
+    assert_eq!(pixel(&turned_h, 51, 51), pixel(&turned, 12, 51));
+
+    rotated.flip_photo(rid, Flip::Vertical);
+    let turned_hv = render_layout(&rotated, 0, &rot_images, 64);
+    assert_eq!(pixel(&turned_hv, 12, 12), pixel(&turned_h, 12, 51));
+    assert_eq!(pixel(&turned_hv, 51, 51), pixel(&turned_h, 51, 12));
+}
+
 fn frame_at_is(layout: &Layout, x: f32, y: f32, id: FrameId) -> bool {
     layout.frame_at(x, y) == Some(id)
 }

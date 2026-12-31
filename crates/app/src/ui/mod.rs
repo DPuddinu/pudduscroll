@@ -1,16 +1,22 @@
+mod actions;
 mod card;
+mod chrome;
 mod crop;
 mod draw;
+mod export_modal;
 #[cfg(test)]
 mod features;
 mod history;
 mod home;
+mod jobs;
+mod modals;
 mod rail;
 mod session;
 mod settings;
 mod shell;
 mod skeleton;
 mod strip;
+mod strip_paint;
 mod toast;
 mod toolbar;
 

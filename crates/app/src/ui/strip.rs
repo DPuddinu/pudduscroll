@@ -1,21 +1,42 @@
 use eframe::egui;
 use pudduscroll_core::{
-    FrameId, FrameRect, Handle, border_thickness, canvas_at, cover_fit, frame_local,
+    FrameId, FrameRect, Handle, Layout, canvas_at, cover_fit, frame_local,
     frame_rotation_from_pointer, pan_for_origin, photo_local, resize_frame, rotation_from_pointer,
     snap_edited_frame_resize, snap_frame, unrotate_about,
 };
 
 use super::draw::{
-    cursor_for, editor_strip_size, fit_editor_zoom, frame_screen, frame_screen_corners, grid_step,
-    next_editor_zoom, norm_rect, paint_alignment_grid, paint_clipped_image, paint_frame,
-    paint_frame_outline, paint_loading, paint_photo_border, paint_plus, paint_resize_handle,
-    paint_rotate_handle, paint_rotated_photo, paint_spun_border, paint_spun_fill,
-    paint_spun_outline, paint_spun_photo, photo_screen, rotate_around, rotate_handle_geometry,
-    rotate_handle_hit, screen_to_norm, spun_handle_at, spun_points, zoom_strip_pan,
+    cursor_for, editor_strip_size, fit_editor_zoom, frame_screen, grid_step, next_editor_zoom,
+    rotate_around, rotate_handle_geometry, rotate_handle_hit, screen_to_norm, spun_handle_at,
+    zoom_strip_pan,
 };
-use super::{
-    ACCENT, CANVAS_BG, Drag, EDITOR_ZOOM_SPEED, OUTSIDE_FRAME_ALPHA, PudduScrollApp, Route,
-};
+use super::{Drag, EDITOR_ZOOM_SPEED, PudduScrollApp};
+
+#[derive(Clone, Copy)]
+struct StripPointer {
+    pressed: bool,
+    down: bool,
+    released: bool,
+    press: Option<egui::Pos2>,
+    interact: Option<egui::Pos2>,
+    latest: Option<egui::Pos2>,
+}
+
+impl StripPointer {
+    fn read(ctx: &egui::Context) -> Self {
+        ctx.input(|input| {
+            let pointer = &input.pointer;
+            Self {
+                pressed: pointer.primary_pressed(),
+                down: pointer.primary_down(),
+                released: pointer.primary_released(),
+                press: pointer.press_origin(),
+                interact: pointer.interact_pos(),
+                latest: pointer.latest_pos(),
+            }
+        })
+    }
+}
 
 impl PudduScrollApp {
     pub(super) fn sync_zoom_basis(&mut self) {
@@ -185,10 +206,7 @@ impl PudduScrollApp {
                 egui::CursorIcon::Grab
             });
         }
-        if blocked || self.center_strip {
-            return;
-        }
-        if origin.is_none() {
+        if blocked || self.center_strip || origin.is_none() {
             return;
         }
         if !down {
@@ -307,48 +325,49 @@ impl PudduScrollApp {
         self.plus_rects.iter().any(|(_, rect)| rect.contains(pos))
     }
 
-    pub(super) fn gesture_at(&self, rect: egui::Rect, pos: egui::Pos2) -> Option<Drag> {
-        let layout = self.layout()?;
-        let ratio = layout.ratio.value();
-        let count = layout.canvas_count;
+    fn selected_handle_gesture(
+        &self,
+        layout: &Layout,
+        rect: egui::Rect,
+        pos: egui::Pos2,
+    ) -> Option<Drag> {
+        let id = self.selected?;
+        let frame = layout.frame(id)?;
+        let screen = frame_screen(rect, layout.canvas_count, frame);
         if self.edit_frame
-            && let Some(id) = self.selected
-            && let Some(frame) = layout.frame(id)
+            && let Some(handle) = spun_handle_at(screen, frame.rotation, pos)
         {
-            let screen = frame_screen(rect, count, frame);
-            if let Some(handle) = spun_handle_at(screen, frame.rotation, pos) {
-                return Some(Drag::ResizeFrame {
-                    id,
-                    handle,
-                    x: frame.x,
-                    y: frame.y,
-                    w: frame.w,
-                    h: frame.h,
-                });
-            }
+            return Some(Drag::ResizeFrame {
+                id,
+                handle,
+                x: frame.x,
+                y: frame.y,
+                w: frame.w,
+                h: frame.h,
+            });
         }
-        if self.frame_rotate
-            && self.crop_session.is_none()
-            && let Some(id) = self.selected
-            && let Some(frame) = layout.frame(id)
-        {
-            let screen = frame_screen(rect, count, frame);
-            if frame_rotate_hit(screen, frame.rotation, pos) {
-                return Some(Drag::RotateFrame { id });
-            }
+        if self.crop_session.is_some() {
+            return None;
+        }
+        if self.frame_rotate && frame_rotate_hit(screen, frame.rotation, pos) {
+            return Some(Drag::RotateFrame { id });
         }
         if self.free_rotate
-            && self.crop_session.is_none()
-            && let Some(id) = self.selected
-            && let Some(frame) = layout.frame(id)
             && let Some(photo) = frame.photo.as_ref()
+            && rotate_handle_hit(screen, photo.rotation, pos)
         {
-            let screen = frame_screen(rect, count, frame);
-            if rotate_handle_hit(screen, photo.rotation, pos) {
-                return Some(Drag::Rotate { id });
-            }
+            return Some(Drag::Rotate { id });
         }
-        let (nx, ny) = screen_to_norm(rect, count, pos);
+        None
+    }
+
+    pub(super) fn gesture_at(&self, rect: egui::Rect, pos: egui::Pos2) -> Option<Drag> {
+        let layout = self.layout()?;
+        if let Some(drag) = self.selected_handle_gesture(layout, rect, pos) {
+            return Some(drag);
+        }
+        let ratio = layout.ratio.value();
+        let (nx, ny) = screen_to_norm(rect, layout.canvas_count, pos);
         let id = layout.frame_at(nx, ny)?;
         let frame = layout.frame(id)?;
         if self.edit_frame {
@@ -367,7 +386,9 @@ impl PudduScrollApp {
             grab_y: local_y - fit.y,
         })
     }
+}
 
+impl PudduScrollApp {
     pub(super) fn drag_frame(
         &mut self,
         ctx: &egui::Context,
@@ -378,71 +399,101 @@ impl PudduScrollApp {
         if self.export_open || self.overwrite_dir.is_some() || self.confirm.is_some() {
             return;
         }
-        let (pressed, down, released, press, interact, latest) = ctx.input(|input| {
-            let pointer = &input.pointer;
-            (
-                pointer.primary_pressed(),
-                pointer.primary_down(),
-                pointer.primary_released(),
-                pointer.press_origin(),
-                pointer.interact_pos(),
-                pointer.latest_pos(),
-            )
-        });
+        let pointer = StripPointer::read(ctx);
         let touch = ctx.input(egui::InputState::any_touches);
-        let finger_view = |drag: &Drag| matches!(drag, Drag::MoveFrame { .. } | Drag::Pan { .. });
-        if self.drag.is_none() && pressed && !Self::space_held(ctx) {
-            if let Some(origin) = press.or(interact).or(latest) {
-                if editor.contains(origin) && ctx.layer_id_at(origin).is_none_or(|hit| hit == layer)
-                {
-                    let gesture = self.gesture_at(rect, origin);
-                    let pans = touch && gesture.as_ref().is_none_or(finger_view);
-                    if pans {
-                        self.active_canvas = self
-                            .canvas_index_at(rect, origin)
-                            .or_else(|| self.canvas_for_press(rect, origin));
-                    } else {
-                        let frame_hit = self.hits_frame_or_handle(rect, origin);
-                        if frame_hit {
-                            self.active_canvas = self.canvas_for_press(rect, origin);
-                        } else {
-                            self.active_canvas = self.canvas_index_at(rect, origin);
-                        }
-                        let hit = self.active_canvas.is_some() || frame_hit;
-                        if hit && !self.plus_hit(origin) {
-                            self.begin_drag(rect, origin);
-                        }
-                    }
-                }
-            }
+        let space = Self::space_held(ctx);
+        if self.drag.is_none() && pointer.pressed && !space {
+            self.handle_strip_press(ctx, rect, editor, layer, pointer, touch);
         }
-        if self.drag.is_some() && (down || released) {
-            if let Some(pos) = interact.or(latest).or(press) {
-                self.update_drag(rect, pos);
-            }
+        if self.drag.is_some()
+            && (pointer.down || pointer.released)
+            && let Some(pos) = pointer.interact.or(pointer.latest).or(pointer.press)
+        {
+            self.update_drag(rect, pos);
         }
-        if self.drag.is_none() && down && !Self::space_held(ctx) {
-            if let Some(origin) = press.filter(|origin| {
-                editor.contains(*origin)
-                    && ctx
-                        .layer_id_at(*origin)
-                        .is_none_or(|hit| hit.order != egui::Order::Debug)
-                    && self
-                        .gesture_at(rect, *origin)
-                        .is_none_or(|drag| touch && finger_view(&drag))
-            }) {
-                if let Some(pos) = latest.or(interact) {
-                    if pos.distance(origin) > 6.0 {
-                        let delta = ctx.input(|input| input.pointer.delta());
-                        if delta != egui::Vec2::ZERO {
-                            self.strip_pan += delta;
-                            self.center_strip = false;
-                            self.gesture = "view".to_string();
-                        }
-                    }
-                }
-            }
+        if self.drag.is_none() && pointer.down && !space {
+            self.handle_background_pan(ctx, rect, editor, pointer, touch);
         }
+        self.apply_drag_cursor(ctx, rect, editor, pointer, space);
+        if pointer.released {
+            self.finish_strip_drag(ctx);
+        }
+    }
+
+    fn handle_strip_press(
+        &mut self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        editor: egui::Rect,
+        layer: egui::LayerId,
+        pointer: StripPointer,
+        touch: bool,
+    ) {
+        let Some(origin) = pointer.press.or(pointer.interact).or(pointer.latest) else {
+            return;
+        };
+        if !editor.contains(origin) || ctx.layer_id_at(origin).is_some_and(|hit| hit != layer) {
+            return;
+        }
+        let gesture = self.gesture_at(rect, origin);
+        if touch && gesture.as_ref().is_none_or(is_finger_view) {
+            self.active_canvas = self
+                .canvas_index_at(rect, origin)
+                .or_else(|| self.canvas_for_press(rect, origin));
+            return;
+        }
+        let frame_hit = self.hits_frame_or_handle(rect, origin);
+        self.active_canvas = if frame_hit {
+            self.canvas_for_press(rect, origin)
+        } else {
+            self.canvas_index_at(rect, origin)
+        };
+        if (self.active_canvas.is_some() || frame_hit) && !self.plus_hit(origin) {
+            self.begin_drag(rect, origin);
+        }
+    }
+
+    fn handle_background_pan(
+        &mut self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        editor: egui::Rect,
+        pointer: StripPointer,
+        touch: bool,
+    ) {
+        let Some(origin) = pointer.press.filter(|origin| {
+            editor.contains(*origin)
+                && ctx
+                    .layer_id_at(*origin)
+                    .is_none_or(|hit| hit.order != egui::Order::Debug)
+                && self
+                    .gesture_at(rect, *origin)
+                    .is_none_or(|drag| touch && is_finger_view(&drag))
+        }) else {
+            return;
+        };
+        let Some(pos) = pointer.latest.or(pointer.interact) else {
+            return;
+        };
+        if pos.distance(origin) <= 6.0 {
+            return;
+        }
+        let delta = ctx.input(|input| input.pointer.delta());
+        if delta != egui::Vec2::ZERO {
+            self.strip_pan += delta;
+            self.center_strip = false;
+            self.gesture = "view".to_string();
+        }
+    }
+
+    fn apply_drag_cursor(
+        &self,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        editor: egui::Rect,
+        pointer: StripPointer,
+        space: bool,
+    ) {
         match self.drag {
             Some(
                 Drag::MoveFrame { .. }
@@ -451,67 +502,67 @@ impl PudduScrollApp {
                 | Drag::RotateFrame { .. },
             ) => {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                if down {
+                if pointer.down {
                     ctx.set_dragged_id(egui::Id::unique("frame-gesture"));
                 }
             }
             Some(Drag::ResizeFrame { handle, .. }) => {
                 ctx.set_cursor_icon(cursor_for(handle));
-                if down {
+                if pointer.down {
                     ctx.set_dragged_id(egui::Id::unique("frame-gesture"));
                 }
             }
             None => {
-                if Self::space_held(ctx) {
-                    if let Some(pos) = latest.or(interact).or(press) {
-                        if editor.contains(pos) {
-                            let grabbing =
-                                down && press.is_some_and(|origin| editor.contains(origin));
-                            ctx.set_cursor_icon(if grabbing {
-                                egui::CursorIcon::Grabbing
-                            } else {
-                                egui::CursorIcon::Grab
-                            });
-                        }
-                    }
-                } else if let Some(pos) = latest.or(interact).or(press) {
-                    if editor.contains(pos)
-                        && let Some(icon) = self.cursor_at(rect, pos)
-                    {
-                        ctx.set_cursor_icon(icon);
-                    }
+                let Some(pos) = pointer.latest.or(pointer.interact).or(pointer.press) else {
+                    return;
+                };
+                if !editor.contains(pos) {
+                    return;
+                }
+                if space {
+                    let grabbing =
+                        pointer.down && pointer.press.is_some_and(|origin| editor.contains(origin));
+                    ctx.set_cursor_icon(if grabbing {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                } else if let Some(icon) = self.cursor_at(rect, pos) {
+                    ctx.set_cursor_icon(icon);
                 }
             }
         }
-        if released {
-            if let Some(drag) = self.drag.take() {
-                match drag {
-                    Drag::Pan { .. } => self.gesture = "pan".to_string(),
-                    Drag::Rotate { .. } | Drag::RotateFrame { .. } => {
-                        self.gesture = "rotate".to_string();
-                    }
-                    Drag::MoveFrame { id, .. } => {
-                        if self.snap_to_grid {
-                            self.snap_released_frame(id);
-                            self.gesture = "snap".to_string();
-                        } else {
-                            self.gesture = "frame".to_string();
-                        }
-                    }
-                    Drag::ResizeFrame { id, handle, .. } => {
-                        if self.snap_to_grid {
-                            self.snap_released_resize(id, handle);
-                            self.gesture = "snap".to_string();
-                        } else {
-                            self.gesture = "frame".to_string();
-                        }
-                    }
+    }
+
+    fn finish_strip_drag(&mut self, ctx: &egui::Context) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        match drag {
+            Drag::Pan { .. } => self.gesture = "pan".to_string(),
+            Drag::Rotate { .. } | Drag::RotateFrame { .. } => {
+                self.gesture = "rotate".to_string();
+            }
+            Drag::MoveFrame { id, .. } => {
+                if self.snap_to_grid {
+                    self.snap_released_frame(id);
+                    self.gesture = "snap".to_string();
+                } else {
+                    self.gesture = "frame".to_string();
                 }
-                self.seal_drag();
-                self.note_geometry();
-                ctx.stop_dragging();
+            }
+            Drag::ResizeFrame { id, handle, .. } => {
+                if self.snap_to_grid {
+                    self.snap_released_resize(id, handle);
+                    self.gesture = "snap".to_string();
+                } else {
+                    self.gesture = "frame".to_string();
+                }
             }
         }
+        self.seal_drag();
+        self.note_geometry();
+        ctx.stop_dragging();
     }
 
     pub(super) fn snap_released_frame(&mut self, id: FrameId) {
@@ -628,258 +679,6 @@ impl PudduScrollApp {
         }
     }
 
-    pub(super) fn draw_strip(
-        &mut self,
-        ui: &mut egui::Ui,
-        painter: &egui::Painter,
-        rect: egui::Rect,
-        clip: egui::Rect,
-    ) {
-        let Some((ratio, count)) = self.metrics() else {
-            return;
-        };
-        let frames = self
-            .layout()
-            .map(|layout| layout.frames.clone())
-            .unwrap_or_default();
-        let canvas_w = rect.width() / count.max(1) as f32;
-        let active = self.active_canvas.filter(|index| *index < count);
-        for index in 0..count {
-            let canvas = canvas_screen(rect, count, index);
-            let visible = canvas.intersect(clip);
-            if !visible.is_positive() {
-                continue;
-            }
-            painter.rect_filled(visible, 0.0, CANVAS_BG);
-            if Some(index) != active && visible.contains(canvas.left_top() + egui::vec2(8.0, 6.0)) {
-                painter.text(
-                    canvas.left_top() + egui::vec2(8.0, 6.0),
-                    egui::Align2::LEFT_TOP,
-                    format!("{}", index + 1),
-                    egui::FontId::proportional(13.0),
-                    egui::Color32::from_black_alpha(110),
-                );
-            }
-        }
-        let session_id = self.crop_session.as_ref().map(|session| session.id);
-        let mut ordered = frames.clone();
-        ordered.sort_by_key(|frame| frame.z);
-        for frame in &ordered {
-            if session_id == Some(frame.id) {
-                continue;
-            }
-            let screen = frame_screen(rect, count, frame);
-            let spun = frame.rotation.abs() > 1.0e-4;
-            let corners = spun.then(|| frame_screen_corners(rect, count, frame, ratio));
-            if frame.photo.is_none() {
-                if let Some(corners) = corners {
-                    paint_spun_fill(painter, &corners, clip, egui::Color32::from_black_alpha(16));
-                } else {
-                    fill_outside(painter, screen, rect, clip);
-                    let visible = screen.intersect(rect).intersect(clip);
-                    if visible.is_positive() {
-                        painter.rect_filled(visible, 0.0, egui::Color32::from_black_alpha(16));
-                    }
-                }
-            }
-            if let Some(photo) = &frame.photo
-                && let Some(asset) = self.assets.get(&frame.id)
-                && let Some(fit) = cover_fit(frame, ratio)
-            {
-                let cover = norm_rect(rect, count, fit.x, fit.y, fit.w, fit.h);
-                let uv = egui::Rect::from_min_max(
-                    egui::pos2(photo.crop.x, photo.crop.y),
-                    egui::pos2(photo.crop.x + photo.crop.w, photo.crop.y + photo.crop.h),
-                );
-                let faded = egui::Color32::from_white_alpha(OUTSIDE_FRAME_ALPHA);
-                if let Some(corners) = corners {
-                    paint_spun_photo(painter, rect, count, frame, ratio, clip, asset.texture.id());
-                    let color = frame.border_color;
-                    paint_spun_border(
-                        painter,
-                        &corners,
-                        border_thickness(frame.border, canvas_w, rect.height()),
-                        egui::Color32::from_rgba_unmultiplied(
-                            color[0], color[1], color[2], color[3],
-                        ),
-                    );
-                } else if photo.rotation.abs() > 1.0e-4 {
-                    paint_rotated_photo(
-                        painter,
-                        rect,
-                        count,
-                        frame,
-                        ratio,
-                        clip,
-                        asset.texture.id(),
-                    );
-                } else {
-                    paint_clipped_image(
-                        painter,
-                        cover,
-                        clip.intersect(screen),
-                        uv,
-                        asset.texture.id(),
-                        faded,
-                    );
-                    paint_clipped_image(
-                        painter,
-                        cover,
-                        clip.intersect(photo_screen(rect, count, frame)),
-                        uv,
-                        asset.texture.id(),
-                        egui::Color32::WHITE,
-                    );
-                }
-                if corners.is_none() {
-                    paint_photo_border(
-                        painter,
-                        screen,
-                        clip,
-                        frame,
-                        egui::vec2(canvas_w, rect.height()),
-                    );
-                }
-            }
-        }
-        if self.show_grid {
-            paint_alignment_grid(painter, rect, count, clip, self.grid_cells());
-        }
-        for index in 1..count {
-            let x = rect.min.x + index as f32 * canvas_w;
-            if x < clip.left() || x > clip.right() {
-                continue;
-            }
-            let y0 = rect.top().max(clip.top());
-            let y1 = rect.bottom().min(clip.bottom());
-            painter.line_segment(
-                [egui::pos2(x, y0), egui::pos2(x, y1)],
-                egui::Stroke::new(2.0, egui::Color32::from_rgb(18, 18, 18)),
-            );
-        }
-        for frame in &ordered {
-            if session_id == Some(frame.id) {
-                continue;
-            }
-            let screen = frame_screen(rect, count, frame);
-            let shown = frame.photo.is_some() && self.assets.contains_key(&frame.id);
-            let corners = (frame.rotation.abs() > 1.0e-4)
-                .then(|| frame_screen_corners(rect, count, frame, ratio));
-            if let Some(corners) = corners {
-                if !shown {
-                    paint_spun_outline(painter, &corners, egui::Color32::from_rgb(42, 36, 30));
-                }
-                if self.selected == Some(frame.id) {
-                    paint_spun_outline(painter, &corners, ACCENT);
-                }
-            } else {
-                if !shown {
-                    paint_frame_outline(
-                        painter,
-                        screen,
-                        rect,
-                        count,
-                        clip,
-                        egui::Color32::from_rgb(42, 36, 30),
-                        false,
-                    );
-                }
-                if self.selected == Some(frame.id) {
-                    paint_frame_outline(painter, screen, rect, count, clip, ACCENT, true);
-                }
-            }
-            let loading_here = matches!(
-                self.route,
-                Route::Carousel(carousel_id) if self.loading.contains_key(&(carousel_id, frame.id))
-            );
-            if loading_here {
-                paint_loading(ui, screen, clip);
-            } else if frame.photo.is_none() && matches!(self.route, Route::Carousel(_)) {
-                let center = screen.center();
-                let radius = 16.0;
-                let hit =
-                    egui::Rect::from_center_size(center, egui::vec2(radius * 2.0, radius * 2.0));
-                self.plus_rects.push((frame.id, hit));
-                paint_plus(painter, center, radius);
-                let response = ui.allocate_rect(hit, egui::Sense::click());
-                self.remember(format!("plus-{}", frame.id.0), response.rect);
-                if response.clicked() && !Self::space_held(ui.ctx()) {
-                    let id = frame.id;
-                    self.fill_frame(ui.ctx(), id);
-                }
-            }
-        }
-        if self.crop_session.is_some() {
-            self.paint_session_crop(painter, rect, clip);
-        }
-        self.paint_active_canvas(painter, rect, clip, count);
-    }
-
-    pub(super) fn paint_frame_handles(
-        &self,
-        painter: &egui::Painter,
-        strip: egui::Rect,
-        clip: egui::Rect,
-    ) {
-        if self.crop_session.is_some() || !self.edit_frame {
-            return;
-        }
-        let Some(id) = self.selected else {
-            return;
-        };
-        let Some((_, count)) = self.metrics() else {
-            return;
-        };
-        let Some(frame) = self.layout().and_then(|layout| layout.frame(id)) else {
-            return;
-        };
-        let screen = frame_screen(strip, count, frame);
-        let pad = screen.width().max(screen.height());
-        if !screen.expand(pad).intersects(clip.expand(24.0)) {
-            return;
-        }
-        let painter = painter.with_clip_rect(clip);
-        for (_, pos) in spun_points(screen, frame.rotation) {
-            paint_resize_handle(&painter, pos, 9.0, clip);
-        }
-    }
-
-    pub(super) fn paint_rotate_handle(
-        &self,
-        painter: &egui::Painter,
-        strip: egui::Rect,
-        clip: egui::Rect,
-    ) {
-        if self.crop_session.is_some() || (!self.free_rotate && !self.frame_rotate) {
-            return;
-        }
-        let Some(id) = self.selected else {
-            return;
-        };
-        let Some((_, count)) = self.metrics() else {
-            return;
-        };
-        let Some(frame) = self.layout().and_then(|layout| layout.frame(id)) else {
-            return;
-        };
-        let screen = frame_screen(strip, count, frame);
-        let painter = painter.with_clip_rect(clip);
-        if self.frame_rotate {
-            let (edge, handle) = rotate_handle_geometry(screen, 0.0);
-            let center = screen.center();
-            let edge = rotate_around(center, edge, frame.rotation);
-            let handle = rotate_around(center, handle, frame.rotation);
-            painter.line_segment([edge, handle], egui::Stroke::new(2.0, ACCENT));
-            painter.circle_filled(handle, 7.0, egui::Color32::WHITE);
-            painter.circle_stroke(handle, 7.0, egui::Stroke::new(2.0, ACCENT));
-        }
-        if self.free_rotate
-            && let Some(photo) = frame.photo.as_ref()
-        {
-            paint_rotate_handle(&painter, screen, photo.rotation);
-        }
-    }
-
     pub(super) fn strip_cursor(&self, response: &egui::Response, rect: egui::Rect) {
         let cropping = self
             .crop_session
@@ -926,40 +725,40 @@ impl PudduScrollApp {
         self.cursor_at(rect, pos)
     }
 
-    pub(super) fn cursor_at(&self, rect: egui::Rect, pos: egui::Pos2) -> Option<egui::CursorIcon> {
-        let layout = self.layout()?;
-        let count = layout.canvas_count;
-        if self.frame_rotate
-            && self.crop_session.is_none()
-            && let Some(id) = self.selected
-            && let Some(frame) = layout.frame(id)
-        {
-            let screen = frame_screen(rect, count, frame);
-            if frame_rotate_hit(screen, frame.rotation, pos) {
+    fn selected_handle_cursor(
+        &self,
+        layout: &Layout,
+        rect: egui::Rect,
+        pos: egui::Pos2,
+    ) -> Option<egui::CursorIcon> {
+        let id = self.selected?;
+        let frame = layout.frame(id)?;
+        let screen = frame_screen(rect, layout.canvas_count, frame);
+        if self.crop_session.is_none() {
+            if self.frame_rotate && frame_rotate_hit(screen, frame.rotation, pos) {
                 return Some(egui::CursorIcon::Grab);
             }
-        }
-        if self.free_rotate
-            && self.crop_session.is_none()
-            && let Some(id) = self.selected
-            && let Some(frame) = layout.frame(id)
-            && let Some(photo) = frame.photo.as_ref()
-        {
-            let screen = frame_screen(rect, count, frame);
-            if rotate_handle_hit(screen, photo.rotation, pos) {
+            if self.free_rotate
+                && let Some(photo) = frame.photo.as_ref()
+                && rotate_handle_hit(screen, photo.rotation, pos)
+            {
                 return Some(egui::CursorIcon::Grab);
             }
         }
         if self.edit_frame
-            && let Some(id) = self.selected
-            && let Some(frame) = layout.frame(id)
+            && let Some(handle) = spun_handle_at(screen, frame.rotation, pos)
         {
-            let screen = frame_screen(rect, count, frame);
-            if let Some(handle) = spun_handle_at(screen, frame.rotation, pos) {
-                return Some(cursor_for(handle));
-            }
+            return Some(cursor_for(handle));
         }
-        let (nx, ny) = screen_to_norm(rect, count, pos);
+        None
+    }
+
+    pub(super) fn cursor_at(&self, rect: egui::Rect, pos: egui::Pos2) -> Option<egui::CursorIcon> {
+        let layout = self.layout()?;
+        if let Some(icon) = self.selected_handle_cursor(layout, rect, pos) {
+            return Some(icon);
+        }
+        let (nx, ny) = screen_to_norm(rect, layout.canvas_count, pos);
         let id = layout.frame_at(nx, ny)?;
         if self.edit_frame || layout.frame(id).is_some_and(|frame| frame.photo.is_some()) {
             Some(egui::CursorIcon::Grab)
@@ -1002,35 +801,10 @@ impl PudduScrollApp {
         let (x, y) = screen_to_norm(strip, count, pos);
         canvas_at(count, x, y)
     }
+}
 
-    fn paint_active_canvas(
-        &self,
-        painter: &egui::Painter,
-        rect: egui::Rect,
-        clip: egui::Rect,
-        count: usize,
-    ) {
-        let Some(index) = self.active_canvas.filter(|index| *index < count) else {
-            return;
-        };
-        let canvas = canvas_screen(rect, count, index);
-        paint_frame(painter, canvas, clip, 3.0, ACCENT);
-        let badge = egui::Rect::from_min_size(
-            canvas.left_top() + egui::vec2(8.0, 6.0),
-            egui::vec2(28.0, 20.0),
-        );
-        if !canvas.intersect(clip).intersects(badge) {
-            return;
-        }
-        painter.rect_filled(badge, 4.0, ACCENT);
-        painter.text(
-            badge.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("{}", index + 1),
-            egui::FontId::proportional(13.0),
-            egui::Color32::BLACK,
-        );
-    }
+fn is_finger_view(drag: &Drag) -> bool {
+    matches!(drag, Drag::MoveFrame { .. } | Drag::Pan { .. })
 }
 
 fn column_at(count: usize, x: f32) -> Option<usize> {
@@ -1048,50 +822,4 @@ fn frame_rotate_hit(screen: egui::Rect, angle: f32, pos: egui::Pos2) -> bool {
     let (_, handle) = rotate_handle_geometry(screen, 0.0);
     let handle = rotate_around(screen.center(), handle, angle);
     handle.distance(pos) <= 16.0
-}
-
-fn canvas_screen(strip: egui::Rect, count: usize, index: usize) -> egui::Rect {
-    let canvas_w = strip.width() / count.max(1) as f32;
-    egui::Rect::from_min_size(
-        egui::pos2(strip.min.x + index as f32 * canvas_w, strip.min.y),
-        egui::vec2(canvas_w, strip.height()),
-    )
-}
-
-fn fill_outside(painter: &egui::Painter, screen: egui::Rect, strip: egui::Rect, clip: egui::Rect) {
-    let visible = screen.intersect(clip);
-    if !visible.is_positive() {
-        return;
-    }
-    let color = egui::Color32::from_black_alpha(
-        u8::try_from(u16::from(OUTSIDE_FRAME_ALPHA) * 16 / 255).unwrap_or(6),
-    );
-    let inside = visible.intersect(strip);
-    if !inside.is_positive() {
-        painter.rect_filled(visible, 0.0, color);
-        return;
-    }
-    let bands = [
-        egui::Rect::from_min_max(
-            visible.left_top(),
-            egui::pos2(visible.right(), inside.top()),
-        ),
-        egui::Rect::from_min_max(
-            egui::pos2(visible.left(), inside.bottom()),
-            visible.right_bottom(),
-        ),
-        egui::Rect::from_min_max(
-            egui::pos2(visible.left(), inside.top()),
-            egui::pos2(inside.left(), inside.bottom()),
-        ),
-        egui::Rect::from_min_max(
-            egui::pos2(inside.right(), inside.top()),
-            egui::pos2(visible.right(), inside.bottom()),
-        ),
-    ];
-    for band in bands {
-        if band.is_positive() {
-            painter.rect_filled(band, 0.0, color);
-        }
-    }
 }

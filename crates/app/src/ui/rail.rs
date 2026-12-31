@@ -1,5 +1,5 @@
 use eframe::egui;
-use pudduscroll_core::{CROP_PRESETS, Crop, FrameId, LayerMove, render_layout};
+use pudduscroll_core::{CROP_PRESETS, FrameId, LayerMove, render_layout};
 
 const EXPORT_PREVIEW_WIDTH: u32 = 1280;
 const TOOL_COUNT: usize = 4;
@@ -25,8 +25,8 @@ const LAYERS_MIN_H: f32 = 200.0;
 const LAYERS_FLOOR_H: f32 = 48.0;
 
 use super::draw::{
-    Glyph, apply_rail_drag, counted, icon_button, paint_glyph, rail_pane_heights, rail_splitter,
-    rail_weights_from, section_scroll, short_name,
+    Glyph, apply_rail_drag, counted, crop_uv, icon_button, paint_glyph, rail_pane_heights,
+    rail_splitter, rail_weights_from, section_scroll, short_name,
 };
 use super::{
     ACCENT, COVER_EMPTY, HAIRLINE, IncomingPhoto, MUTED, PANEL, PudduScrollApp, RailTool, Route,
@@ -44,8 +44,23 @@ impl PudduScrollApp {
     pub(super) fn layer_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.heading("Layers");
-        let rows: Vec<(FrameId, String, Option<Crop>)> = self
-            .layout()
+        let rows = self.layer_rows();
+        ui.label(egui::RichText::new(counted(rows.len(), "frame", "frames")).color(MUTED));
+        ui.add_space(4.0);
+        if rows.is_empty() {
+            ui.label("No frames yet.");
+        }
+        section_scroll(ui, "layers-list").show(ui, |ui| {
+            let count = rows.len();
+            for (index, (id, name, uv)) in rows.iter().enumerate() {
+                self.paint_layer_row(ui, index, count, *id, name, *uv);
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn layer_rows(&self) -> Vec<(FrameId, String, Option<egui::Rect>)> {
+        self.layout()
             .map(|layout| {
                 layout
                     .frames_front_to_back()
@@ -55,114 +70,115 @@ impl PudduScrollApp {
                             .photo
                             .as_ref()
                             .map_or_else(|| "Frame".to_string(), |photo| photo.name.clone());
-                        let crop = frame.photo.as_ref().map(|photo| photo.crop);
-                        (frame.id, name, crop)
+                        let uv = frame
+                            .photo
+                            .as_ref()
+                            .map(|photo| crop_uv(photo.crop, photo.flip_x, photo.flip_y));
+                        (frame.id, name, uv)
                     })
                     .collect()
             })
-            .unwrap_or_default();
-        ui.label(egui::RichText::new(counted(rows.len(), "frame", "frames")).color(MUTED));
-        ui.add_space(4.0);
-        if rows.is_empty() {
-            ui.label("No frames yet.");
-        }
-        section_scroll(ui, "layers-list").show(ui, |ui| {
-            let count = rows.len();
-            for (index, (id, name, crop)) in rows.iter().enumerate() {
-                let id = *id;
-                let selected = self.selected == Some(id);
-                let (row, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 48.0),
-                    egui::Sense::click(),
-                );
-                if response.clicked() {
-                    self.selected = Some(id);
-                    if let Some(index) = self.canvas_under_frame(id) {
-                        self.active_canvas = Some(index);
-                    }
-                }
-                {
-                    let painter = ui.painter();
-                    if selected {
-                        painter.rect_filled(row, 6.0, SELECT_BG);
-                    }
-                    let thumb = egui::Rect::from_min_size(
-                        row.min + egui::vec2(6.0, 4.0),
-                        egui::vec2(40.0, 40.0),
-                    );
-                    painter.rect_filled(thumb, 2.0, COVER_EMPTY);
-                    if let Some(crop) = crop
-                        && let Some(asset) = self.assets.get(&id)
-                    {
-                        let uv = egui::Rect::from_min_max(
-                            egui::pos2(crop.x, crop.y),
-                            egui::pos2(crop.x + crop.w, crop.y + crop.h),
-                        );
-                        painter.image(asset.texture.id(), thumb, uv, egui::Color32::WHITE);
-                    }
-                    painter.text(
-                        row.min + egui::vec2(54.0, 15.0),
-                        egui::Align2::LEFT_TOP,
-                        short_name(name),
-                        egui::FontId::proportional(14.0),
-                        if selected { ACCENT } else { TEXT },
-                    )
-                };
-                let pointer_on_row = ui.input(|input| {
-                    input
-                        .pointer
-                        .latest_pos()
-                        .is_some_and(|pos| row.contains(pos))
-                });
-                if ui.rect_contains_pointer(row) || pointer_on_row {
-                    let button = 22.0;
-                    let gap = 3.0;
-                    let cluster_w = button * 4.0 + gap * 3.0;
-                    let origin_x = row.right() - 4.0 - cluster_w;
-                    let cover = egui::Rect::from_min_max(
-                        egui::pos2(origin_x - 6.0, row.top()),
-                        row.right_bottom(),
-                    );
-                    ui.painter().rect_filled(
-                        cover,
-                        egui::CornerRadius {
-                            nw: 0,
-                            ne: 6,
-                            sw: 0,
-                            se: 6,
-                        },
-                        if selected { SELECT_BG } else { PANEL },
-                    );
-                    for (slot, (glyph, movement, enabled)) in [
-                        (Glyph::Up, LayerMove::Up, index > 0),
-                        (Glyph::Down, LayerMove::Down, index + 1 < count),
-                        (Glyph::Top, LayerMove::Top, index > 0),
-                        (Glyph::Bottom, LayerMove::Bottom, index + 1 < count),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let rect = egui::Rect::from_min_size(
-                            egui::pos2(
-                                origin_x + slot as f32 * (button + gap),
-                                row.center().y - button * 0.5,
-                            ),
-                            egui::vec2(button, button),
-                        );
-                        if icon_button(ui, rect, ("layer-move", id.0, slot), enabled, false, glyph)
-                            .clicked()
-                            && enabled
-                            && self
-                                .layout_mut()
-                                .is_some_and(|layout| layout.move_layer(id, movement))
-                        {
-                            self.note_geometry();
-                        }
-                    }
-                }
+            .unwrap_or_default()
+    }
+
+    fn paint_layer_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        count: usize,
+        id: FrameId,
+        name: &str,
+        uv: Option<egui::Rect>,
+    ) {
+        let selected = self.selected == Some(id);
+        let (row, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+        if response.clicked() {
+            self.selected = Some(id);
+            if let Some(canvas_index) = self.canvas_under_frame(id) {
+                self.active_canvas = Some(canvas_index);
             }
+        }
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(row, 6.0, SELECT_BG);
+        }
+        let thumb =
+            egui::Rect::from_min_size(row.min + egui::vec2(6.0, 4.0), egui::vec2(40.0, 40.0));
+        painter.rect_filled(thumb, 2.0, COVER_EMPTY);
+        if let Some(uv) = uv
+            && let Some(asset) = self.assets.get(&id)
+        {
+            painter.image(asset.texture.id(), thumb, uv, egui::Color32::WHITE);
+        }
+        painter.text(
+            row.min + egui::vec2(54.0, 15.0),
+            egui::Align2::LEFT_TOP,
+            short_name(name),
+            egui::FontId::proportional(14.0),
+            if selected { ACCENT } else { TEXT },
+        );
+        let pointer_on_row = ui.input(|input| {
+            input
+                .pointer
+                .latest_pos()
+                .is_some_and(|pos| row.contains(pos))
         });
-        ui.add_space(8.0);
+        if ui.rect_contains_pointer(row) || pointer_on_row {
+            self.paint_layer_move_buttons(ui, row, id, index, count, selected);
+        }
+    }
+
+    fn paint_layer_move_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: egui::Rect,
+        id: FrameId,
+        index: usize,
+        count: usize,
+        selected: bool,
+    ) {
+        let button = 22.0;
+        let gap = 3.0;
+        let cluster_w = button * 4.0 + gap * 3.0;
+        let origin_x = row.right() - 4.0 - cluster_w;
+        let cover =
+            egui::Rect::from_min_max(egui::pos2(origin_x - 6.0, row.top()), row.right_bottom());
+        ui.painter().rect_filled(
+            cover,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 6,
+                sw: 0,
+                se: 6,
+            },
+            if selected { SELECT_BG } else { PANEL },
+        );
+        for (slot, (glyph, movement, enabled)) in [
+            (Glyph::Up, LayerMove::Up, index > 0),
+            (Glyph::Down, LayerMove::Down, index + 1 < count),
+            (Glyph::Top, LayerMove::Top, index > 0),
+            (Glyph::Bottom, LayerMove::Bottom, index + 1 < count),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    origin_x + slot as f32 * (button + gap),
+                    row.center().y - button * 0.5,
+                ),
+                egui::vec2(button, button),
+            );
+            if icon_button(ui, rect, ("layer-move", id.0, slot), enabled, false, glyph).clicked()
+                && enabled
+                && self
+                    .layout_mut()
+                    .is_some_and(|layout| layout.move_layer(id, movement))
+            {
+                self.note_geometry();
+            }
+        }
     }
 
     pub(super) fn crop_panel(&mut self, ui: &mut egui::Ui) {
@@ -315,32 +331,15 @@ impl PudduScrollApp {
         });
         ctx.request_repaint();
     }
+}
 
+impl PudduScrollApp {
     pub(super) fn paint_rail(&mut self, ui: &mut egui::Ui, rail_rect: egui::Rect, face: RailFace) {
         if !rail_rect.is_positive() {
             return;
         }
         let icons = matches!(face, RailFace::Icons);
-        let layer = egui::LayerId::new(
-            egui::Order::Debug,
-            ui.scope_id().with(match face {
-                RailFace::Icons => "rail-icons",
-                RailFace::Panel => "rail-panel",
-                RailFace::Wide => "rail",
-            }),
-        );
-        ui.ctx().memory_mut(|mem| {
-            mem.areas_mut().set_state(
-                layer,
-                egui::AreaState {
-                    pivot_pos: Some(rail_rect.left_top()),
-                    pivot: egui::Align2::LEFT_TOP,
-                    size: Some(rail_rect.size()),
-                    interactable: true,
-                    last_became_visible_at: None,
-                },
-            );
-        });
+        let layer = rail_layer(ui, rail_rect, face);
         let mut rail_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(if icons { "rail-icons" } else { "rail-ui" })
@@ -367,33 +366,51 @@ impl PudduScrollApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         content.set_clip_rect(inner);
+        let spent = self.paint_rail_header(&mut content, inner, face);
+        if !icons {
+            self.paint_rail_panes(&mut content, inner, spent, &ctx);
+        }
+    }
 
-        let mut spent = 0.0;
-        if !matches!(face, RailFace::Panel) {
-            let cols = if icons { 1 } else { TOOL_COLS };
-            let cell_h = if icons { ICON_CELL_H } else { TOOL_CELL_H };
-            let tiles_h = (tool_rows(TOOL_COUNT, cols) as f32 * cell_h).min(inner.height());
-            let tiles_rect = egui::Rect::from_min_size(
-                content.cursor().left_top(),
-                egui::vec2(inner.width(), tiles_h),
-            );
-            self.paint_tool_tiles(&mut content, tiles_rect, cols, icons);
-            content.allocate_rect(tiles_rect, egui::Sense::hover());
-            spent = tiles_h;
-            if icons {
-                return;
-            }
+    fn paint_rail_header(
+        &mut self,
+        content: &mut egui::Ui,
+        inner: egui::Rect,
+        face: RailFace,
+    ) -> f32 {
+        if matches!(face, RailFace::Panel) {
+            return 0.0;
+        }
+        let icons = matches!(face, RailFace::Icons);
+        let cols = if icons { 1 } else { TOOL_COLS };
+        let cell_h = if icons { ICON_CELL_H } else { TOOL_CELL_H };
+        let tiles_h = (tool_rows(TOOL_COUNT, cols) as f32 * cell_h).min(inner.height());
+        let tiles_rect = egui::Rect::from_min_size(
+            content.cursor().left_top(),
+            egui::vec2(inner.width(), tiles_h),
+        );
+        self.paint_tool_tiles(content, tiles_rect, cols, icons);
+        content.allocate_rect(tiles_rect, egui::Sense::hover());
+        if !icons {
             content.painter().hline(
                 tiles_rect.x_range(),
                 tiles_rect.bottom(),
                 egui::Stroke::new(1.0, HAIRLINE),
             );
         }
+        tiles_h
+    }
 
+    fn paint_rail_panes(
+        &mut self,
+        content: &mut egui::Ui,
+        inner: egui::Rect,
+        spent: f32,
+        ctx: &egui::Context,
+    ) {
         let body = (inner.height() - spent).max(0.0);
         let mins = rail_mins(body);
         let mut heights = rail_pane_heights(body, self.rail_weights, mins);
-        let mut drag = None;
 
         let tool_rect = egui::Rect::from_min_size(
             content.cursor().left_top(),
@@ -413,14 +430,11 @@ impl PudduScrollApp {
                 RailTool::Canvas => self.canvas_panel(ui),
                 RailTool::Photo => self.photo_panel(ui),
                 RailTool::Crop => self.crop_panel(ui),
-                RailTool::Snapshots => self.snapshot_panel(ui, &ctx),
+                RailTool::Snapshots => self.snapshot_panel(ui, ctx),
             });
         content.allocate_rect(tool_rect, egui::Sense::hover());
 
-        let (delta, stopped) = rail_splitter(&mut content);
-        if let Some(delta) = delta {
-            drag = Some(delta);
-        }
+        let (drag, stopped) = rail_splitter(content);
 
         let layers_rect = egui::Rect::from_min_size(
             content.cursor().left_top(),
@@ -459,10 +473,11 @@ impl PudduScrollApp {
         let rows = tool_rows(tools.len(), cols);
         let grid_h = (rows as f32 * cell_h).min(rect.height());
         let grid_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), grid_h));
-        let cell_w = grid_rect.width() / cols.max(1) as f32;
+        let cols = cols.max(1);
+        let cell_w = grid_rect.width() / cols as f32;
         for (index, (tool, label, glyph)) in tools.into_iter().enumerate() {
-            let col = index % cols.max(1);
-            let row = index / cols.max(1);
+            let col = index % cols;
+            let row = index / cols;
             let cell = egui::Rect::from_min_size(
                 egui::pos2(
                     grid_rect.left() + col as f32 * cell_w,
@@ -470,54 +485,86 @@ impl PudduScrollApp {
                 ),
                 egui::vec2(cell_w, cell_h),
             );
-            if cell.bottom() > rect.bottom() + 0.5 {
-                continue;
+            if cell.bottom() <= rect.bottom() + 0.5 {
+                self.paint_tool_tile(ui, cell, tool, label, glyph, icons);
             }
-            let selected = self.rail_tool == tool && (!icons || self.rail_open);
-            let response = ui.interact(
-                cell,
-                ui.scope_id().with(("rail-tool", label)),
-                egui::Sense::click(),
-            );
-            if response.clicked() {
-                if icons && self.rail_tool == tool {
-                    self.rail_open = !self.rail_open;
-                } else {
-                    self.rail_tool = tool;
-                    self.rail_open = true;
-                }
-            }
-            response
-                .clone()
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(label);
-            if selected {
-                ui.painter().rect_filled(cell.shrink(2.0), 6.0, SELECT_BG);
-            }
-            let icon = if icons {
-                egui::Rect::from_center_size(cell.center(), egui::vec2(22.0, 22.0))
-            } else {
-                egui::Rect::from_center_size(
-                    egui::pos2(cell.center().x, cell.top() + 22.0),
-                    egui::vec2(22.0, 22.0),
-                )
-            };
-            paint_glyph(
-                ui.painter(),
-                icon,
-                glyph,
-                if selected { ACCENT } else { TEXT },
-            );
-            if !icons {
-                ui.painter().text(
-                    egui::pos2(cell.center().x, cell.bottom() - 14.0),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::FontId::proportional(13.0),
-                    if selected { ACCENT } else { MUTED },
-                );
-            }
-            self.remember(format!("rail-tool-{label}"), cell);
         }
     }
+
+    fn paint_tool_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        cell: egui::Rect,
+        tool: RailTool,
+        label: &str,
+        glyph: Glyph,
+        icons: bool,
+    ) {
+        let selected = self.rail_tool == tool && (!icons || self.rail_open);
+        let response = ui.interact(
+            cell,
+            ui.scope_id().with(("rail-tool", label)),
+            egui::Sense::click(),
+        );
+        if response.clicked() {
+            if icons && self.rail_tool == tool {
+                self.rail_open = !self.rail_open;
+            } else {
+                self.rail_tool = tool;
+                self.rail_open = true;
+            }
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label);
+        if selected {
+            ui.painter().rect_filled(cell.shrink(2.0), 6.0, SELECT_BG);
+        }
+        let icon_center = if icons {
+            cell.center()
+        } else {
+            egui::pos2(cell.center().x, cell.top() + 22.0)
+        };
+        let icon = egui::Rect::from_center_size(icon_center, egui::vec2(22.0, 22.0));
+        paint_glyph(
+            ui.painter(),
+            icon,
+            glyph,
+            if selected { ACCENT } else { TEXT },
+        );
+        if !icons {
+            ui.painter().text(
+                egui::pos2(cell.center().x, cell.bottom() - 14.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                if selected { ACCENT } else { MUTED },
+            );
+        }
+        self.remember(format!("rail-tool-{label}"), cell);
+    }
+}
+
+fn rail_layer(ui: &egui::Ui, rail_rect: egui::Rect, face: RailFace) -> egui::LayerId {
+    let layer = egui::LayerId::new(
+        egui::Order::Debug,
+        ui.scope_id().with(match face {
+            RailFace::Icons => "rail-icons",
+            RailFace::Panel => "rail-panel",
+            RailFace::Wide => "rail",
+        }),
+    );
+    ui.ctx().memory_mut(|mem| {
+        mem.areas_mut().set_state(
+            layer,
+            egui::AreaState {
+                pivot_pos: Some(rail_rect.left_top()),
+                pivot: egui::Align2::LEFT_TOP,
+                size: Some(rail_rect.size()),
+                interactable: true,
+                last_became_visible_at: None,
+            },
+        );
+    });
+    layer
 }

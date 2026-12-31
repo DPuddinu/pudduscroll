@@ -33,5 +33,8 @@ fi
 # shellcheck disable=SC1091
 source "${HOME}/.cargo/env"
 rustup component add rustfmt clippy
+if ! command -v rust-doctor >/dev/null 2>&1; then
+	cargo install rust-doctor --locked
+fi
 
 echo "WSL checks ready. From Windows, git hooks run these via WSL."

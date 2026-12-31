@@ -572,7 +572,14 @@ fn an_empty_carousel_frame_shows_a_plus() {
     }
     click(&mut app, &ctx, "rail-tool-photo");
     settle(&mut app, &ctx);
-    for name in ["from-link", "rotate-ccw", "rotate-cw", "rotate-free"] {
+    for name in [
+        "from-link",
+        "rotate-ccw",
+        "rotate-cw",
+        "rotate-free",
+        "flip-horizontal",
+        "flip-vertical",
+    ] {
         assert!(shown(&app, name), "{name} missing");
     }
     assert!(shown(&app, "rail-tool-snapshots"));
@@ -626,6 +633,8 @@ fn a_template_frame_has_no_plus() {
     settle(&mut app, &ctx);
     assert!(!shown(&app, "from-link"));
     assert!(!shown(&app, "rotate-ccw"));
+    assert!(!shown(&app, "flip-horizontal"));
+    assert!(!shown(&app, "flip-vertical"));
     click(&mut app, &ctx, "rail-tool-canvas");
     settle(&mut app, &ctx);
     assert!(shown(&app, "add-frame"));
@@ -807,4 +816,153 @@ fn home_card_lists_pass_pixel_checks() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn flip_buttons_mirror_the_photo_on_screen_and_undo() {
+    let (ctx, mut app) = ready();
+    let carousel_id = app.library.create_carousel();
+    let frame_id = app
+        .library
+        .carousels
+        .iter()
+        .find(|carousel| carousel.id == carousel_id)
+        .expect("carousel")
+        .layout
+        .frames[0]
+        .id;
+    let mut quad = image::RgbaImage::new(64, 64);
+    for (x, y, px) in quad.enumerate_pixels_mut() {
+        *px = match (x < 32, y < 32) {
+            (true, true) => image::Rgba([220, 20, 20, 255]),
+            (false, true) => image::Rgba([20, 200, 20, 255]),
+            (true, false) => image::Rgba([20, 40, 220, 255]),
+            (false, false) => image::Rgba([230, 220, 20, 255]),
+        };
+    }
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(quad)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("png");
+    let blob = crate::library::blob_from_bytes("quad.png", bytes).expect("quad");
+    app.library.set_photo(carousel_id, frame_id, blob);
+    app.enter(Route::Carousel(carousel_id), &ctx);
+    app.show_grid = false;
+    app.selected = Some(frame_id);
+    let mut raster = pudduscroll_ui_check::Raster::default();
+    let _ = render_home(&mut app, &ctx, &mut raster, VIEW);
+    click(&mut app, &ctx, "rail-tool-photo");
+    let _ = render_home(&mut app, &ctx, &mut raster, VIEW);
+    let before = render_home(&mut app, &ctx, &mut raster, VIEW);
+
+    let strip = app.strip_rect.expect("strip");
+    let frame = app
+        .layout()
+        .and_then(|layout| layout.frame(frame_id))
+        .expect("frame")
+        .clone();
+    let screen = frame_screen(strip, 1, &frame);
+    let sample = |img: &pudduscroll_ui_check::Image, fx: f32, fy: f32| {
+        let x = (screen.left() + screen.width() * fx).round() as i32;
+        let y = (screen.top() + screen.height() * fy).round() as i32;
+        img.get(x, y)
+    };
+    let tl0 = sample(&before, 0.25, 0.25);
+    let tr0 = sample(&before, 0.75, 0.25);
+    let bl0 = sample(&before, 0.25, 0.75);
+    let br0 = sample(&before, 0.75, 0.75);
+    assert!(tl0[0] > tl0[1] && tl0[0] > tl0[2], "{tl0:?}");
+    assert!(tr0[1] > tr0[0] && tr0[1] > tr0[2], "{tr0:?}");
+    assert!(bl0[2] > bl0[0] && bl0[2] > bl0[1], "{bl0:?}");
+    assert!(br0[0] > br0[2] && br0[1] > br0[2], "{br0:?}");
+
+    click(&mut app, &ctx, "flip-horizontal");
+    let horiz = render_home(&mut app, &ctx, &mut raster, VIEW);
+    assert!(
+        app.layout()
+            .and_then(|layout| layout.frame(frame_id))
+            .and_then(|frame| frame.photo.as_ref())
+            .expect("photo")
+            .flip_x
+    );
+    assert_eq!(sample(&horiz, 0.25, 0.25), tr0);
+    assert_eq!(sample(&horiz, 0.75, 0.25), tl0);
+    assert_eq!(sample(&horiz, 0.25, 0.75), br0);
+    assert_eq!(sample(&horiz, 0.75, 0.75), bl0);
+
+    click(&mut app, &ctx, "flip-vertical");
+    let both = render_home(&mut app, &ctx, &mut raster, VIEW);
+    let photo = app
+        .layout()
+        .and_then(|layout| layout.frame(frame_id))
+        .and_then(|frame| frame.photo.as_ref())
+        .expect("photo");
+    assert!(photo.flip_x && photo.flip_y);
+    assert_eq!(sample(&both, 0.25, 0.25), br0);
+    assert_eq!(sample(&both, 0.75, 0.25), bl0);
+    assert_eq!(sample(&both, 0.25, 0.75), tr0);
+    assert_eq!(sample(&both, 0.75, 0.75), tl0);
+
+    app.undo_edit(&ctx);
+    let undone = render_home(&mut app, &ctx, &mut raster, VIEW);
+    let photo = app
+        .layout()
+        .and_then(|layout| layout.frame(frame_id))
+        .and_then(|frame| frame.photo.as_ref())
+        .expect("photo");
+    assert!(photo.flip_x && !photo.flip_y);
+    assert_eq!(sample(&undone, 0.25, 0.25), tr0);
+    assert_eq!(sample(&undone, 0.75, 0.25), tl0);
+    assert_eq!(sample(&undone, 0.25, 0.75), br0);
+    assert_eq!(sample(&undone, 0.75, 0.75), bl0);
+}
+
+#[test]
+fn remove_photo_confirm_cancels_on_escape_and_accepts_on_enter() {
+    let (ctx, mut app) = ready();
+    let carousel_id = app.library.create_carousel();
+    let frame_id = app
+        .library
+        .carousels
+        .iter()
+        .find(|carousel| carousel.id == carousel_id)
+        .expect("carousel")
+        .layout
+        .frames[0]
+        .id;
+    app.library.set_photo(carousel_id, frame_id, cover());
+    app.enter(Route::Carousel(carousel_id), &ctx);
+    app.selected = Some(frame_id);
+    settle(&mut app, &ctx);
+    click(&mut app, &ctx, "rail-tool-photo");
+    settle(&mut app, &ctx);
+
+    click(&mut app, &ctx, "remove-photo");
+    assert!(matches!(
+        app.confirm,
+        Some(super::Confirm::RemovePhoto(id)) if id == frame_id
+    ));
+    tap(&mut app, &ctx, egui::Key::Escape);
+    assert!(app.confirm.is_none());
+    assert!(
+        app.layout()
+            .and_then(|layout| layout.frame(frame_id))
+            .is_some_and(|frame| frame.photo.is_some())
+    );
+
+    tap(&mut app, &ctx, egui::Key::Delete);
+    assert!(matches!(
+        app.confirm,
+        Some(super::Confirm::RemovePhoto(id)) if id == frame_id
+    ));
+    tap(&mut app, &ctx, egui::Key::Enter);
+    assert!(app.confirm.is_none());
+    assert!(
+        app.layout()
+            .and_then(|layout| layout.frame(frame_id))
+            .is_some_and(|frame| frame.photo.is_none())
+    );
 }

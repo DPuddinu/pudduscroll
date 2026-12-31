@@ -16,6 +16,9 @@ eframe = "0.37"
 rfd = "0.17"
 pudduscroll-core = { path = "crates/core" }
 
+[profile.release]
+overflow-checks = true
+
 [profile.dev.package."*"]
 opt-level = 3
 

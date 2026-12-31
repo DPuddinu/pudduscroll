@@ -1,5 +1,5 @@
 use crate::image::{Image, dist_sq, rgb};
-use crate::scene::{PxRect, Scene, bands};
+use crate::scene::{PxRect, Scene, bands, fill_color, interior};
 use crate::{Check, Finding};
 
 const FILL_SLACK: i32 = 120;
@@ -83,8 +83,16 @@ impl ElementGap {
     }
 
     fn inside(self, scene: &Scene<'_>, item: PxRect, findings: &mut Vec<Finding>) {
-        let fill = padding_color(scene.image, item);
-        let rect = interior(scene.image, item, scene.background, fill);
+        let fill = fill_color(scene.image, item);
+        let rect = interior(
+            scene.image,
+            item,
+            scene.background,
+            fill,
+            FILL_SLACK,
+            12,
+            EDGE_SLACK,
+        );
         if rect.w == 0 || rect.h == 0 {
             findings.push(Finding {
                 check: self.name(),
@@ -117,14 +125,14 @@ impl ElementGap {
         findings: &mut Vec<Finding>,
     ) {
         let parts = segments(tones, split_color);
-        if parts.is_empty() {
+        let Some(last) = parts.last() else {
             return;
-        }
+        };
         let lead = parts[0].0 as i32;
         if lead < self.min_gap {
             findings.push(self.edge(item, rect, horizontal, true));
         }
-        let tail = tones.len() as i32 - parts.last().expect("part").1 as i32;
+        let tail = tones.len() as i32 - last.1 as i32;
         if tail < self.min_gap {
             findings.push(self.edge(item, rect, horizontal, false));
         }
@@ -169,82 +177,6 @@ impl ElementGap {
             bounds: if horizontal { rect } else { item },
         }
     }
-}
-
-fn padding_color(image: &Image, bounds: PxRect) -> [u8; 3] {
-    let mut counts: Vec<([u8; 3], u32)> = Vec::new();
-    for depth in [2, 4, 8, 12] {
-        for color in edge_samples(image, bounds, depth) {
-            let key = color.map(|channel| channel / 8 * 8);
-            if let Some((_, count)) = counts.iter_mut().find(|(known, _)| *known == key) {
-                *count += 1;
-            } else {
-                counts.push((key, 1));
-            }
-        }
-    }
-    counts
-        .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .map_or([0, 0, 0], |(color, _)| color)
-}
-
-fn edge_samples(image: &Image, bounds: PxRect, depth: i32) -> [[u8; 3]; 4] {
-    let cx = bounds.x + bounds.w as i32 / 2;
-    let cy = bounds.y + bounds.h as i32 / 2;
-    [
-        rgb(image.get(cx, bounds.y + depth)),
-        rgb(image.get(cx, bounds.bottom() - 1 - depth)),
-        rgb(image.get(bounds.x + depth, cy)),
-        rgb(image.get(bounds.right() - 1 - depth, cy)),
-    ]
-}
-
-fn interior(image: &Image, bounds: PxRect, background: [u8; 3], fill: [u8; 3]) -> PxRect {
-    let top = depth(image, bounds, background, fill, true, true) + EDGE_SLACK;
-    let bottom = depth(image, bounds, background, fill, true, false) + EDGE_SLACK;
-    let left = depth(image, bounds, background, fill, false, true) + EDGE_SLACK;
-    let right = depth(image, bounds, background, fill, false, false) + EDGE_SLACK;
-    PxRect {
-        x: bounds.x + left,
-        y: bounds.y + top,
-        w: (bounds.w as i32 - left - right).max(0) as u32,
-        h: (bounds.h as i32 - top - bottom).max(0) as u32,
-    }
-}
-
-fn depth(
-    image: &Image,
-    bounds: PxRect,
-    background: [u8; 3],
-    fill: [u8; 3],
-    horizontal: bool,
-    leading: bool,
-) -> i32 {
-    let center_x = bounds.x + bounds.w as i32 / 2;
-    let center_y = bounds.y + bounds.h as i32 / 2;
-    let limit = if horizontal {
-        bounds.h as i32
-    } else {
-        bounds.w as i32
-    };
-    let limit = limit.min(12);
-    for step in 0..limit {
-        let (x, y) = match (horizontal, leading) {
-            (true, true) => (center_x, bounds.y + step),
-            (true, false) => (center_x, bounds.bottom() - 1 - step),
-            (false, true) => (bounds.x + step, center_y),
-            (false, false) => (bounds.right() - 1 - step, center_y),
-        };
-        let color = rgb(image.get(x, y));
-        if dist_sq(color, background) <= FILL_SLACK {
-            continue;
-        }
-        if dist_sq(color, fill) <= FILL_SLACK {
-            return step;
-        }
-    }
-    limit
 }
 
 fn tones(image: &Image, rect: PxRect, background: [u8; 3], fill: [u8; 3], rows: bool) -> Vec<Tone> {

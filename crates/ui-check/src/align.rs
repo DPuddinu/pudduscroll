@@ -1,5 +1,5 @@
 use crate::image::{Image, dist_sq, rgb};
-use crate::scene::{PxRect, Scene, bands};
+use crate::scene::{PxRect, Scene, bands, fill_color, interior};
 use crate::{Check, Finding};
 
 const FILL_SLACK: i32 = 120;
@@ -153,7 +153,7 @@ fn median(values: impl Iterator<Item = i32>) -> i32 {
 
 fn bands_of(scene: &Scene<'_>, item: PxRect) -> Vec<Band> {
     let fill = fill_color(scene.image, item);
-    let rect = interior(scene.image, item, scene.background, fill);
+    let rect = interior(scene.image, item, scene.background, fill, FILL_SLACK, 16, 0);
     if rect.w == 0 || rect.h == 0 {
         return Vec::new();
     }
@@ -207,8 +207,25 @@ fn subject(
     h: u32,
 ) -> (i32, i32) {
     let top = rect.y + start;
-    let subject_y = walk_rows(scene.image, rect, background, fill, top, h);
-    let subject_x = walk_columns(scene.image, rect, background, fill, top, h);
+    let subject_y = walk_axis(scene.image, background, fill, top, h as i32, |step| Probe {
+        across: true,
+        at: top + step,
+        origin: rect.x,
+        span: rect.w as i32,
+    });
+    let subject_x = walk_axis(
+        scene.image,
+        background,
+        fill,
+        rect.x,
+        rect.w as i32,
+        |step| Probe {
+            across: false,
+            at: rect.x + step,
+            origin: top,
+            span: h as i32,
+        },
+    );
     (subject_y - item.y, subject_x - item.x)
 }
 
@@ -220,33 +237,26 @@ struct Probe {
     span: i32,
 }
 
-fn walk_rows(
+fn walk_axis(
     image: &Image,
-    rect: PxRect,
     background: [u8; 3],
     fill: [u8; 3],
-    top: i32,
-    h: u32,
+    base: i32,
+    limit: i32,
+    probe: impl Fn(i32) -> Probe,
 ) -> i32 {
-    let probe = |step: i32| Probe {
-        across: true,
-        at: top + step,
-        origin: rect.x,
-        span: rect.w as i32,
+    let Some((start, first_average)) = solid_start(image, background, fill, limit, &probe) else {
+        return base;
     };
-    let Some(start) = solid_start(image, background, fill, h as i32, &probe) else {
-        return top;
-    };
-    let first = line_tone(image, background, fill, probe(start)).expect("solid row");
-    for step in (start + 1)..h as i32 {
+    for step in (start + 1)..limit {
         let Some((solid, average)) = line_tone(image, background, fill, probe(step)) else {
             continue;
         };
-        if !solid || dist_sq(average, first.1) > SHIFT {
-            return top + step;
+        if !solid || dist_sq(average, first_average) > SHIFT {
+            return base + step;
         }
     }
-    top + start
+    base + start
 }
 
 fn solid_start(
@@ -255,39 +265,11 @@ fn solid_start(
     fill: [u8; 3],
     limit: i32,
     probe: &dyn Fn(i32) -> Probe,
-) -> Option<i32> {
-    (0..limit).find(|&step| {
-        line_tone(image, background, fill, probe(step)).is_some_and(|(solid, _)| solid)
+) -> Option<(i32, [u8; 3])> {
+    (0..limit).find_map(|step| {
+        let (solid, average) = line_tone(image, background, fill, probe(step))?;
+        solid.then_some((step, average))
     })
-}
-
-fn walk_columns(
-    image: &Image,
-    rect: PxRect,
-    background: [u8; 3],
-    fill: [u8; 3],
-    top: i32,
-    h: u32,
-) -> i32 {
-    let probe = |step: i32| Probe {
-        across: false,
-        at: rect.x + step,
-        origin: top,
-        span: h as i32,
-    };
-    let Some(start) = solid_start(image, background, fill, rect.w as i32, &probe) else {
-        return rect.x;
-    };
-    let first = line_tone(image, background, fill, probe(start)).expect("solid column");
-    for step in (start + 1)..rect.w as i32 {
-        let Some((solid, average)) = line_tone(image, background, fill, probe(step)) else {
-            continue;
-        };
-        if !solid || dist_sq(average, first.1) > SHIFT {
-            return rect.x + step;
-        }
-    }
-    rect.x + start
 }
 
 fn line_tone(
@@ -352,80 +334,4 @@ fn ink_x(
             dist_sq(color, background) > FILL_SLACK && dist_sq(color, fill) > FILL_SLACK
         })
         .map(|offset| rect.x + offset)
-}
-
-fn interior(image: &Image, bounds: PxRect, background: [u8; 3], fill: [u8; 3]) -> PxRect {
-    let top = depth(image, bounds, background, fill, true, true);
-    let bottom = depth(image, bounds, background, fill, true, false);
-    let left = depth(image, bounds, background, fill, false, true);
-    let right = depth(image, bounds, background, fill, false, false);
-    PxRect {
-        x: bounds.x + left,
-        y: bounds.y + top,
-        w: (bounds.w as i32 - left - right).max(0) as u32,
-        h: (bounds.h as i32 - top - bottom).max(0) as u32,
-    }
-}
-
-fn depth(
-    image: &Image,
-    bounds: PxRect,
-    background: [u8; 3],
-    fill: [u8; 3],
-    horizontal: bool,
-    leading: bool,
-) -> i32 {
-    let center_x = bounds.x + bounds.w as i32 / 2;
-    let center_y = bounds.y + bounds.h as i32 / 2;
-    let limit = if horizontal {
-        bounds.h as i32
-    } else {
-        bounds.w as i32
-    };
-    let limit = limit.min(16);
-    for step in 0..limit {
-        let (x, y) = match (horizontal, leading) {
-            (true, true) => (center_x, bounds.y + step),
-            (true, false) => (center_x, bounds.bottom() - 1 - step),
-            (false, true) => (bounds.x + step, center_y),
-            (false, false) => (bounds.right() - 1 - step, center_y),
-        };
-        let color = rgb(image.get(x, y));
-        if dist_sq(color, background) <= FILL_SLACK {
-            continue;
-        }
-        if dist_sq(color, fill) <= FILL_SLACK {
-            return step;
-        }
-    }
-    limit
-}
-
-fn fill_color(image: &Image, bounds: PxRect) -> [u8; 3] {
-    let mut counts: Vec<([u8; 3], u32)> = Vec::new();
-    for depth in [2, 4, 8, 12] {
-        for color in edge_samples(image, bounds, depth) {
-            let key = color.map(|channel| channel / 8 * 8);
-            if let Some((_, count)) = counts.iter_mut().find(|(known, _)| *known == key) {
-                *count += 1;
-            } else {
-                counts.push((key, 1));
-            }
-        }
-    }
-    counts
-        .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .map_or([0, 0, 0], |(color, _)| color)
-}
-
-fn edge_samples(image: &Image, bounds: PxRect, depth: i32) -> [[u8; 3]; 4] {
-    let cx = bounds.x + bounds.w as i32 / 2;
-    let cy = bounds.y + bounds.h as i32 / 2;
-    [
-        rgb(image.get(cx, bounds.y + depth)),
-        rgb(image.get(cx, bounds.bottom() - 1 - depth)),
-        rgb(image.get(bounds.x + depth, cy)),
-        rgb(image.get(bounds.right() - 1 - depth, cy)),
-    ]
 }

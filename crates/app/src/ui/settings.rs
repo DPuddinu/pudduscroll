@@ -269,40 +269,34 @@ impl PudduScrollApp {
             .spacing(egui::vec2(16.0, 8.0))
             .show(ui, |ui| {
                 for command in Command::ALL {
-                    ui.label(command.label());
-                    if self.rebind == Some(command) {
-                        ui.label(egui::RichText::new("Press a key").color(ACCENT).size(13.0));
-                    } else {
-                        ui.label(
-                            egui::RichText::new(self.binding_label(command, ui.ctx()))
-                                .color(MUTED)
-                                .size(13.0),
-                        );
-                    }
-                    if command.rebindable() {
-                        let title = if self.rebind == Some(command) {
-                            "Cancel"
-                        } else {
-                            "Change"
-                        };
-                        let change = ui.button(title);
-                        change
-                            .clone()
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        self.remember(format!("bind-{}", command.id()), change.rect);
-                        if change.clicked() {
-                            self.rebind = if self.rebind == Some(command) {
-                                None
-                            } else {
-                                Some(command)
-                            };
-                        }
-                    } else {
-                        ui.label("");
-                    }
-                    ui.end_row();
+                    self.keybinding_row(ui, command);
                 }
             });
+    }
+
+    fn keybinding_row(&mut self, ui: &mut egui::Ui, command: Command) {
+        ui.label(command.label());
+        let capturing = self.rebind == Some(command);
+        let (label, color) = if capturing {
+            ("Press a key".to_string(), ACCENT)
+        } else {
+            (self.binding_label(command, ui.ctx()), MUTED)
+        };
+        ui.label(egui::RichText::new(label).color(color).size(13.0));
+        if command.rebindable() {
+            let title = if capturing { "Cancel" } else { "Change" };
+            let change = ui.button(title);
+            change
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            self.remember(format!("bind-{}", command.id()), change.rect);
+            if change.clicked() {
+                self.rebind = (!capturing).then_some(command);
+            }
+        } else {
+            ui.label("");
+        }
+        ui.end_row();
     }
 
     fn binding_label(&self, command: Command, ctx: &egui::Context) -> String {
@@ -326,14 +320,21 @@ impl PudduScrollApp {
         let modal = self.modal_open();
         match command {
             Command::NewCarousel | Command::Settings => !modal,
-            Command::Export => editor && !modal && !self.exporting && self.has_photo(),
             Command::Undo | Command::Redo | Command::Delete => editor,
-            Command::AddCanvas => {
-                editor && !modal && self.layout().is_some() && self.active_canvas.is_some()
-            }
-            Command::AddFrame | Command::ToggleGrid => editor && !modal && self.layout().is_some(),
             Command::Home => !modal && (self.settings_open || !matches!(self.route, Route::Home)),
             Command::Paste => false,
+            Command::Export | Command::AddCanvas | Command::AddFrame | Command::ToggleGrid => {
+                editor && !modal && self.editor_command_ready(command)
+            }
+        }
+    }
+
+    fn editor_command_ready(&self, command: Command) -> bool {
+        match command {
+            Command::Export => !self.exporting && self.has_photo(),
+            Command::AddCanvas => self.layout().is_some() && self.active_canvas.is_some(),
+            Command::AddFrame | Command::ToggleGrid => self.layout().is_some(),
+            _ => false,
         }
     }
 

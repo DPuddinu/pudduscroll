@@ -34,10 +34,18 @@ fn menu_chrome_style(style: &mut egui::Style) {
     style.visuals.widgets.open.corner_radius = radius;
 }
 
-fn menu_bar_style(style: &mut egui::Style) {
+fn apply_menu_spacing(
+    style: &mut egui::Style,
+    button_padding: egui::Vec2,
+    item_spacing: egui::Vec2,
+) {
     menu_chrome_style(style);
-    style.spacing.button_padding = egui::vec2(MENU_PAD_X, 0.0);
-    style.spacing.item_spacing = egui::vec2(0.0, 0.0);
+    style.spacing.button_padding = button_padding;
+    style.spacing.item_spacing = item_spacing;
+}
+
+fn menu_bar_style(style: &mut egui::Style) {
+    apply_menu_spacing(style, egui::vec2(MENU_PAD_X, 0.0), egui::vec2(0.0, 0.0));
 }
 
 fn menu_chip_width(ui: &egui::Ui, label: &str) -> f32 {
@@ -78,9 +86,7 @@ fn title_menu_button<R>(
 }
 
 fn menu_item_style(style: &mut egui::Style) {
-    menu_chrome_style(style);
-    style.spacing.button_padding = egui::vec2(14.0, 6.0);
-    style.spacing.item_spacing = egui::vec2(0.0, 2.0);
+    apply_menu_spacing(style, egui::vec2(14.0, 6.0), egui::vec2(0.0, 2.0));
 }
 
 impl PudduScrollApp {
@@ -284,26 +290,28 @@ fn round_window(frame: &eframe::Frame) {
 }
 
 #[cfg(windows)]
-fn caption_icon(ctx: &egui::Context) -> egui::TextureHandle {
+fn caption_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let id = egui::Id::unique("caption-icon");
     if let Some(handle) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
-        return handle;
+        return Some(handle);
     }
     let decoded = image::load_from_memory(include_bytes!("../../assets/icon.png"))
-        .expect("caption icon")
+        .ok()?
         .to_rgba8();
     let handle = super::draw::texture_from_preview(ctx, "caption-icon", &decoded);
     ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
-    handle
+    Some(handle)
 }
 
 #[cfg(windows)]
 fn paint_caption_icon(ui: &mut egui::Ui, bar: egui::Rect) {
+    let Some(texture) = caption_icon(ui.ctx()) else {
+        return;
+    };
     let rect = egui::Rect::from_center_size(
         egui::pos2(bar.left() + MENU_PAD_X + CAPTION_ICON * 0.5, bar.center().y),
         egui::vec2(CAPTION_ICON, CAPTION_ICON),
     );
-    let texture = caption_icon(ui.ctx());
     ui.painter().image(
         texture.id(),
         rect,

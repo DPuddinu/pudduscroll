@@ -17,12 +17,20 @@ pub struct FramePhoto {
     pub crop: Crop,
     pub preset: CropPreset,
     pub rotation: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turn {
     Clockwise,
     Counterclockwise,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flip {
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -269,9 +277,7 @@ impl Layout {
     }
 
     pub fn remove_frame(&mut self, id: FrameId) -> bool {
-        let before = self.frames.len();
-        self.frames.retain(|frame| frame.id != id);
-        self.frames.len() != before
+        crate::model::retain_removed(&mut self.frames, |frame| frame.id != id)
     }
 
     #[must_use]
@@ -330,6 +336,8 @@ impl Layout {
             crop: Crop::full(),
             preset: CropPreset::Original,
             rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
         });
     }
 
@@ -390,6 +398,23 @@ impl Layout {
         if let Some(photo) = self.frame_mut(id).and_then(|frame| frame.photo.as_mut()) {
             photo.rotation = normalize_rotation(radians);
         }
+    }
+
+    pub fn flip_photo(&mut self, id: FrameId, flip: Flip) {
+        let Some(photo) = self.frame_mut(id).and_then(|frame| frame.photo.as_mut()) else {
+            return;
+        };
+        match flip {
+            Flip::Horizontal => {
+                photo.flip_x = !photo.flip_x;
+                photo.pan_x = (1.0 - photo.pan_x).clamp(0.0, 1.0);
+            }
+            Flip::Vertical => {
+                photo.flip_y = !photo.flip_y;
+                photo.pan_y = (1.0 - photo.pan_y).clamp(0.0, 1.0);
+            }
+        }
+        photo.rotation = normalize_rotation(-photo.rotation);
     }
 
     pub fn turn_frame(&mut self, id: FrameId, turn: Turn) {
@@ -461,9 +486,7 @@ impl Layout {
 
     #[must_use]
     pub fn frames_front_to_back(&self) -> Vec<&Frame> {
-        let mut frames: Vec<&Frame> = self.frames.iter().collect();
-        frames.sort_by(|a, b| b.z.cmp(&a.z).then(b.id.0.cmp(&a.id.0)));
-        frames
+        crate::model::ordered_front_to_back(&self.frames, |frame| (frame.z, frame.id.0))
     }
 
     #[must_use]

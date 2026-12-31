@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::imageops::{FilterType, crop_imm, overlay, resize, thumbnail};
+use image::imageops::{
+    FilterType, crop_imm, flip_horizontal_in_place, flip_vertical_in_place, overlay, resize,
+    thumbnail,
+};
 use image::{Rgba, RgbaImage};
 
 use crate::{
@@ -100,6 +103,8 @@ pub fn render_canvas(
             &region,
             photo.image_width,
             photo.image_height,
+            false,
+            false,
         );
     }
     output
@@ -125,6 +130,16 @@ pub fn clip_frame_to_canvas(frame: &Frame, canvas: usize, ratio: f32) -> Option<
     let u1 = (ix1 - fit.x) / fit.w;
     let v0 = (iy0 - fit.y) / fit.h;
     let v1 = (iy1 - fit.y) / fit.h;
+    let (u0, u1) = if photo.flip_x {
+        (1.0 - u1, 1.0 - u0)
+    } else {
+        (u0, u1)
+    };
+    let (v0, v1) = if photo.flip_y {
+        (1.0 - v1, 1.0 - v0)
+    } else {
+        (v0, v1)
+    };
     let crop = photo.crop;
     let image_w = photo.image_width as f32;
     let image_h = photo.image_height as f32;
@@ -171,6 +186,8 @@ pub fn render_layout(
                 &region,
                 photo.image_width,
                 photo.image_height,
+                photo.flip_x,
+                photo.flip_y,
             );
         }
         if spun {
@@ -378,6 +395,8 @@ fn paint_rotated(dest: &mut RgbaImage, src: &RgbaImage, frame: &Frame, canvas: u
             if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                 continue;
             }
+            let u = if photo.flip_x { 1.0 - u } else { u };
+            let v = if photo.flip_y { 1.0 - v } else { v };
             let sx = (crop.x + u * crop.w) * image_w;
             let sy = (crop.y + v * crop.h) * image_h;
             let sampled = sample_bilinear(src_raw, src_w, src_h, sx, sy);
@@ -451,7 +470,15 @@ fn over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-fn blit(dest: &mut RgbaImage, src: &RgbaImage, region: &ClippedRegion, space_w: u32, space_h: u32) {
+fn blit(
+    dest: &mut RgbaImage,
+    src: &RgbaImage,
+    region: &ClippedRegion,
+    space_w: u32,
+    space_h: u32,
+    flip_x: bool,
+    flip_y: bool,
+) {
     let dest_w = dest.width() as f32;
     let dest_h = dest.height() as f32;
     let x0 = (region.dest[0] * dest_w).round() as i32;
@@ -485,7 +512,7 @@ fn blit(dest: &mut RgbaImage, src: &RgbaImage, region: &ClippedRegion, space_w: 
     let src_h = ((sy1.ceil() as u32).saturating_sub(src_y))
         .max(1)
         .min(src.height() - src_y);
-    if src_w == rw && src_h == rh {
+    if src_w == rw && src_h == rh && !flip_x && !flip_y {
         overlay(
             dest,
             &*crop_imm(src, src_x, src_y, src_w, src_h),
@@ -494,21 +521,31 @@ fn blit(dest: &mut RgbaImage, src: &RgbaImage, region: &ClippedRegion, space_w: 
         );
         return;
     }
-    let cropped = if src_x == 0 && src_y == 0 && src_w == src.width() && src_h == src.height() {
-        None
+    let mut painted = if src_w == rw && src_h == rh {
+        crop_imm(src, src_x, src_y, src_w, src_h).to_image()
     } else {
-        Some(crop_imm(src, src_x, src_y, src_w, src_h).to_image())
+        let cropped = if src_x == 0 && src_y == 0 && src_w == src.width() && src_h == src.height() {
+            None
+        } else {
+            Some(crop_imm(src, src_x, src_y, src_w, src_h).to_image())
+        };
+        let source = cropped.as_ref().unwrap_or(src);
+        scale_image(source, rw, rh)
     };
-    let source = cropped.as_ref().unwrap_or(src);
-    let resized = scale_image(source, rw, rh);
-    if resized
+    if flip_x {
+        flip_horizontal_in_place(&mut painted);
+    }
+    if flip_y {
+        flip_vertical_in_place(&mut painted);
+    }
+    if painted
         .as_raw()
         .chunks_exact(4)
         .all(|pixel| pixel[3] == 255)
     {
-        copy_opaque(dest, &resized, x0 as u32, y0 as u32);
+        copy_opaque(dest, &painted, x0 as u32, y0 as u32);
     } else {
-        overlay(dest, &resized, x0 as i64, y0 as i64);
+        overlay(dest, &painted, x0 as i64, y0 as i64);
     }
 }
 
