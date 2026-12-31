@@ -1,4 +1,4 @@
-PudduScroll 0.6.1 shows the canvas when the window is narrow.
+PudduScroll 0.7.0 lets you flip photos horizontally and vertically.
 
 ## Downloads
 
@@ -28,8 +28,6 @@ Templates and carousels are saved on this machine:
 
 ## New
 
-- A narrow window shows the canvas.
-- Side tools shrink to icons you tap to open.
-- The canvas controls stay readable when you turn the phone.
-- Add canvas left and Add canvas right add a canvas.
-- On a phone, a drag moves the canvases.
+- Use Flip horizontal and Flip vertical in the Photo tools to mirror a photo.
+- Flipped photos stay mirrored when you crop or export.
+- Press Enter to confirm a delete or replace dialog, or Escape to cancel.
