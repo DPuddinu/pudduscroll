@@ -1,4 +1,4 @@
-PudduScroll 0.8.1 cuts memory use when working with large photo carousels and exports.
+PudduScroll 0.8.2 makes the export preview instant and fixes canvas panning and selection.
 
 ## Downloads
 
@@ -28,7 +28,7 @@ Templates and carousels are saved on this machine:
 
 ## New
 
-- Large carousels use much less memory because photos stay on disk until needed.
-- Startup is faster because Library sidebar photos load only when you open a carousel.
-- Exporting processes one slide at a time to keep memory use low.
-- Clicking the canvas clears the current Library sidebar selection.
+- Export previews switch slides right away without waiting on a background render.
+- The export dialog shows when no folder is chosen and keeps Export disabled until you pick one.
+- Clicking empty space around the strip clears the selected frame and canvas.
+- Dragging empty space to pan stays smooth even when a photo frame passes under your pointer.

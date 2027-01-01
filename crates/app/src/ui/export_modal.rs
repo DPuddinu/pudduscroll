@@ -132,12 +132,12 @@ impl PudduScrollApp {
 
     fn export_folder_line(&self, ui: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(folder) = &self.settings.folder {
-            ui.label(
-                egui::RichText::new(folder.display().to_string())
-                    .color(MUTED)
-                    .size(13.0),
+        {
+            let text = self.settings.folder.as_ref().map_or_else(
+                || "No folder chosen".to_string(),
+                |folder| folder.display().to_string(),
             );
+            ui.label(egui::RichText::new(text).color(MUTED).size(13.0));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = ui;
@@ -163,26 +163,17 @@ impl PudduScrollApp {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let saved = self.settings.folder.is_some();
-                if saved {
-                    let choose = ui.button("Choose folder");
-                    self.remember("export-choose", choose.rect);
-                    if choose.clicked() {
-                        self.start_export();
-                        self.close_export_modal();
-                    }
+                let choose = ui.button("Choose folder");
+                self.remember("export-choose", choose.rect);
+                if choose.clicked() {
+                    self.choose_export_folder();
                 }
-                let label = if saved { "Export" } else { "Choose folder" };
                 let confirm = ui.add_enabled(
-                    !self.exporting,
-                    egui::Button::new(egui::RichText::new(label).color(INK)).fill(ACCENT),
+                    saved && !self.exporting,
+                    egui::Button::new(egui::RichText::new("Export").color(INK)).fill(ACCENT),
                 );
                 self.remember("export-go", confirm.rect);
-                if confirm.clicked() {
-                    if saved {
-                        self.export_saved_folder();
-                    } else {
-                        self.start_export();
-                    }
+                if confirm.clicked() && self.export_saved_folder() {
                     self.close_export_modal();
                 }
             }
@@ -284,18 +275,11 @@ impl PudduScrollApp {
     }
 
     fn paint_preview(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
-        self.ensure_preview(ui.ctx());
-        let ratio = self.metrics().map_or(0.8, |(ratio, _)| ratio);
-        let fitted = fitted_rect(area, ratio, 1.0);
-        let painter = ui.painter();
-        painter.rect_filled(fitted, 0.0, egui::Color32::WHITE);
-        if let Some(texture) = &self.preview_texture {
-            painter.image(
-                texture.id(),
-                fitted,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+        let (ratio, count) = self.metrics().unwrap_or((0.8, 0));
+        if count > 0 && self.preview_index >= count {
+            self.preview_index = count - 1;
         }
+        let fitted = fitted_rect(area, ratio, 1.0);
+        self.paint_export_preview(ui, fitted, self.preview_index);
     }
 }

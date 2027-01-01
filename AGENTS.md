@@ -23,3 +23,9 @@ Desktop Instagram carousel composer. Photos sit on a horizontal strip of canvase
 ## Boundary
 
 Geometry and encoded export output change in `pudduscroll-core`, with a behavior test in `crates/core/src/tests.rs`. The egui shell in `crates/app` calls that crate.
+
+## File size
+
+- Keep each source file at most 350 lines of code.
+- Split large files into smaller, cohesive, readable files along natural responsibilities.
+- Choose split points thoughtfully—do not mechanically slice files at exactly 350 lines, and do not use formatting or compression tricks to game the line count.

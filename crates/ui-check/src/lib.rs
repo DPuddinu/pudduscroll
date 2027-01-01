@@ -1,4 +1,5 @@
 mod align;
+mod detect;
 mod gap;
 mod image;
 mod raster;

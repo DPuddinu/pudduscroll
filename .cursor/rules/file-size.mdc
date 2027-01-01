@@ -1,0 +1,9 @@
+---
+alwaysApply: true
+---
+
+Keep each source file at most 350 lines of code.
+
+- Split large files into smaller, cohesive, readable files along natural responsibilities.
+- Choose split points thoughtfully so each file has a clear purpose—do not mechanically slice files at exactly 350 lines.
+- Never use formatting, minification, or compression tricks to fit under the limit.
