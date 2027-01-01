@@ -1256,13 +1256,13 @@ fn free_rotation_still_fills_the_frame() {
 #[test]
 fn proxy_shrink_keeps_original_dimensions() {
     let shrunk = shrink_long_edge(solid(4096, 1024, [9, 8, 7, 255]), PROXY_LONG_EDGE);
-    assert_eq!((shrunk.width(), shrunk.height()), (2048, 512));
+    assert_eq!((shrunk.width(), shrunk.height()), (1280, 320));
     let kept = shrink_long_edge(solid(32, 16, [1, 2, 3, 255]), PROXY_LONG_EDGE);
     assert_eq!((kept.width(), kept.height()), (32, 16));
 
     let raster = raster_from_bytes(&png_bytes(&solid(4096, 1024, [9, 8, 7, 255]))).unwrap();
     assert_eq!((raster.width, raster.height), (4096, 1024));
-    assert_eq!((raster.proxy.width(), raster.proxy.height()), (2048, 512));
+    assert_eq!((raster.proxy.width(), raster.proxy.height()), (1280, 320));
     assert_eq!(pixel(&raster.proxy, 10, 10), [9, 8, 7, 255]);
 }
 
@@ -1558,6 +1558,60 @@ fn add_left_shifts_frames_and_stops_at_the_limit() {
     assert!(!layout.add_canvas_left());
     assert_eq!(layout.canvas_count, MAX_CANVASES);
     assert!((layout.frame(id).unwrap().x - before).abs() < 1e-6);
+}
+
+#[test]
+fn streaming_export_matches_full_export_and_loads_each_frame_once() {
+    let mut layout = Layout::new(AspectRatio::SQUARE);
+    layout.set_canvas_count(3);
+    let span = layout.add_frame(0);
+    layout.set_frame_rect(span, 0.5, 0.1, 1.0, 0.8);
+    layout.fill_frame(span, "span.png", 40, 40);
+    let right = layout.add_frame(2);
+    layout.set_frame_rect(right, 2.1, 0.1, 0.8, 0.8);
+    layout.fill_frame(right, "right.png", 40, 40);
+
+    let mut encoded: std::collections::HashMap<FrameId, Arc<[u8]>> =
+        std::collections::HashMap::new();
+    encoded.insert(
+        span,
+        Arc::from(png_bytes(&solid(40, 40, [200, 40, 20, 255]))),
+    );
+    encoded.insert(
+        right,
+        Arc::from(png_bytes(&solid(40, 40, [20, 80, 210, 255]))),
+    );
+    let settings = ExportSettings {
+        width: 80,
+        quality: 90,
+        format: ExportFormat::Png,
+    };
+
+    let decoded = decode_frame_images(&encoded, &|_, _| {}).unwrap();
+    let expected = export_layout_canvases(&layout, &decoded, settings).unwrap();
+
+    let loads = std::sync::Mutex::new(std::collections::HashMap::<FrameId, usize>::new());
+    let progress = std::sync::Mutex::new(Vec::new());
+    let streamed = export_layout_canvases_streaming(
+        &layout,
+        settings,
+        |id| {
+            *loads.lock().unwrap().entry(id).or_insert(0) += 1;
+            Ok(encoded.get(&id).cloned())
+        },
+        &|done, total| progress.lock().unwrap().push((done, total)),
+    )
+    .unwrap();
+
+    assert_eq!(streamed.len(), expected.len());
+    for (a, b) in streamed.iter().zip(expected.iter()) {
+        assert_eq!(a.file_name, b.file_name);
+        assert_eq!(a.bytes, b.bytes);
+    }
+    let loads = loads.into_inner().unwrap();
+    assert_eq!(loads.get(&span), Some(&1));
+    assert_eq!(loads.get(&right), Some(&1));
+    assert_eq!(progress.into_inner().unwrap(), vec![(1, 3), (2, 3), (3, 3)]);
 }
 
 #[test]

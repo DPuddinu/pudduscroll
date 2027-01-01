@@ -313,7 +313,7 @@ fn carousel_cover_roundtrip_keeps_photos_lazy() {
         .add_frame(0);
     library.set_photo(carousel_id, frame, sample_blob("night.jpg"));
     let cover = sample_blob("cover.png");
-    let cover_bytes = Arc::clone(&cover.bytes);
+    let cover_bytes = cover.read_bytes().unwrap();
     library.set_cover(carousel_id, cover);
     library.store_to(&root).unwrap();
     library.clear_photos(carousel_id);
@@ -323,7 +323,10 @@ fn carousel_cover_roundtrip_keeps_photos_lazy() {
     assert!(carousel.photos.is_empty());
     assert_eq!(carousel.disk.len(), 1);
     assert!(carousel.cover.is_some());
-    assert_eq!(carousel.cover.as_ref().unwrap().bytes, cover_bytes);
+    assert_eq!(
+        carousel.cover.as_ref().unwrap().read_bytes().unwrap(),
+        cover_bytes
+    );
     let mut carousel = loaded.carousels.into_iter().next().unwrap();
     load_carousel_photos(&mut carousel, &root).unwrap();
     assert!(carousel.photos.contains_key(&frame));
@@ -436,16 +439,17 @@ fn sample_blob(name: &str) -> Blob {
     image::DynamicImage::ImageRgba8(image.clone())
         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
         .unwrap();
+    let proxy = Arc::new(image);
     Blob {
         name: name.to_string(),
         ext: "png".to_string(),
-        bytes: Arc::from(bytes),
-        width: image.width(),
-        height: image.height(),
-        proxy: Arc::new(image),
-        profile: None,
-        screen_cache: Arc::new(Mutex::new(None)),
+        bytes: BlobBytes::InMemory(Arc::from(bytes)),
+        width: proxy.width(),
+        height: proxy.height(),
+        proxy: Some(Arc::clone(&proxy)),
+        thumb: proxy,
         source: None,
+        uid: next_blob_uid(),
     }
 }
 
@@ -502,8 +506,8 @@ fn share_zip_roundtrip_keeps_frames_photos_and_source() {
         .as_mut()
         .unwrap()
         .zoom = 1.5;
-    let original_bytes = Arc::clone(&carousel.photos[&linked_frame].bytes);
-    let disk_bytes = Arc::clone(&carousel.photos[&disk_frame].bytes);
+    let original_bytes = carousel.photos[&linked_frame].read_bytes().unwrap();
+    let disk_bytes = carousel.photos[&disk_frame].read_bytes().unwrap();
     let packaged = carousel_package(carousel).unwrap();
 
     let mut home = Library::empty();
@@ -549,7 +553,10 @@ fn share_zip_roundtrip_keeps_frames_photos_and_source() {
         carousel.photos[&linked_frame].source.as_deref(),
         Some("https://cdn.example.com/night.png?v=1")
     );
-    assert_eq!(carousel.photos[&linked_frame].bytes, original_bytes);
+    assert_eq!(
+        carousel.photos[&linked_frame].read_bytes().unwrap(),
+        original_bytes
+    );
     let disk_photo = carousel
         .layout
         .frame(disk_frame)
@@ -560,7 +567,10 @@ fn share_zip_roundtrip_keeps_frames_photos_and_source() {
     assert!((disk_photo.rotation - 0.6).abs() < 1e-4);
     assert!((disk_photo.zoom - 1.5).abs() < 1e-4);
     assert!(carousel.photos[&disk_frame].source.is_none());
-    assert_eq!(carousel.photos[&disk_frame].bytes, disk_bytes);
+    assert_eq!(
+        carousel.photos[&disk_frame].read_bytes().unwrap(),
+        disk_bytes
+    );
     assert_eq!(
         home.carousels
             .iter()
@@ -636,7 +646,7 @@ fn share_zip_rejects_a_library_a_missing_photo_and_a_path_escape() {
     }
     extra.push((
         "images/c9-f9.png".to_string(),
-        sample_blob("day.png").bytes.to_vec(),
+        sample_blob("day.png").read_bytes().unwrap().to_vec(),
     ));
     let extra = zip_owned(&extra);
     assert!(read_carousel_package(&extra).is_err());
@@ -647,7 +657,7 @@ fn linked_image_rejects_a_page_and_a_bad_url() {
     let photo = sample_blob("photo.png");
     let linked = linked_image(
         "https://example.com/photo.png",
-        photo.bytes.as_ref().to_vec(),
+        photo.read_bytes().unwrap().as_ref().to_vec(),
     )
     .unwrap();
     assert_eq!(
@@ -655,8 +665,14 @@ fn linked_image_rejects_a_page_and_a_bad_url() {
         Some("https://example.com/photo.png")
     );
     assert_eq!(linked.ext, "png");
-    assert_eq!(linked.bytes, photo.bytes);
-    assert!(linked_image("ftp://example.com/a.png", photo.bytes.as_ref().to_vec()).is_err());
+    assert_eq!(linked.read_bytes().unwrap(), photo.read_bytes().unwrap());
+    assert!(
+        linked_image(
+            "ftp://example.com/a.png",
+            photo.read_bytes().unwrap().as_ref().to_vec()
+        )
+        .is_err()
+    );
     assert!(direct_image_url("javascript:alert(1)").is_err());
     assert!(direct_image_url("https:///missing-host/a.png").is_err());
     assert!(linked_image("https://example.com/a.png", b"<html></html>".to_vec()).is_err());
@@ -722,10 +738,65 @@ fn pasted_image_keeps_pixels_without_a_source() {
     assert_eq!(blob.ext, "png");
     assert_eq!(blob.width, 2);
     assert_eq!(blob.height, 1);
-    let decoded = image::load_from_memory(&blob.bytes).unwrap().to_rgba8();
+    let decoded = image::load_from_memory(blob.read_bytes().unwrap().as_ref())
+        .unwrap()
+        .to_rgba8();
     assert_eq!(decoded.as_raw(), &rgba);
     assert!(pasted_image(2, 1, &[0, 0, 0, 255]).is_err());
     assert!(pasted_image(0, 1, &[]).is_err());
+}
+
+#[test]
+fn tray_photo_placed_on_frame_deduplicates_disk_file() {
+    let dir = std::env::temp_dir().join(format!("pudduscroll-tray-dedup-{}", std::process::id()));
+    let _ = crate::disk::remove_dir_all(&dir);
+    let images = dir.join("images");
+    crate::disk::create_dir_all(&images).unwrap();
+
+    let mut library = Library::empty();
+    let carousel_id = library.create_carousel();
+    let frame_id = library.carousels[0].layout.frames[0].id;
+    let tray_file = DiskScope::carousel(carousel_id).library_file(1, "png");
+    let tray_path = images.join(&tray_file);
+    let seed = sample_blob("tray.png");
+    crate::disk::write(&tray_path, seed.read_bytes().unwrap().as_ref()).unwrap();
+
+    library.carousels[0].library_photos.push(LibraryPhoto {
+        id: 1,
+        name: "tray.png".to_string(),
+        ext: "png".to_string(),
+        width: seed.width,
+        height: seed.height,
+        source: None,
+    });
+    library.carousels[0].next_photo_id = 2;
+
+    let loaded = load_blob(&tray_path).unwrap();
+    library.set_photo(carousel_id, frame_id, loaded);
+
+    assert_eq!(
+        library.carousels[0].disk[&frame_id].file.as_deref(),
+        Some(tray_file.as_str())
+    );
+    library.store_to(&dir).unwrap();
+
+    let dup_file = images.join(DiskScope::carousel(carousel_id).photo_file(frame_id, "png"));
+    assert!(tray_path.is_file());
+    assert!(!dup_file.exists());
+
+    let reloaded = Library::load_from(&dir).unwrap();
+    assert_eq!(
+        reloaded.carousels[0].disk[&frame_id].file.as_deref(),
+        Some(tray_file.as_str())
+    );
+
+    // Removing the tray item must keep the shared file alive while the frame still references it.
+    let ids: HashSet<u64> = [1].into_iter().collect();
+    assert!(library.remove_library_photos(carousel_id, &ids));
+    library.store_to(&dir).unwrap();
+    assert!(tray_path.is_file());
+
+    let _ = crate::disk::remove_dir_all(&dir);
 }
 
 fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {

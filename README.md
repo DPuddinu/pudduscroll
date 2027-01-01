@@ -144,6 +144,48 @@ cargo run --release
 
 The library is `~/Library/Application Support/pudduscroll`.
 
+## Release
+
+The version lives in one place: `[workspace.package].version` in the root `Cargo.toml`. Crate manifests use `version.workspace = true`, and path dependencies omit `version`.
+
+Follow semver:
+
+- `x` (major): breaking change for users or the library file
+- `y` (minor): new user-facing capability
+- `z` (patch): fix or small safe change
+
+Steps to ship a release from a clean tree:
+
+1. **Choose the next version** from `git status`, `git diff`, and recent `git log`.
+2. **Update the version and release notes.**
+   - Set `[workspace.package].version` in the root `Cargo.toml` to `x.y.z`.
+   - Update `.github/release-notes.md`: swap the version in the opening sentence (keeping the Downloads table and install help as they are) and replace the `## New` bullets with 2–5 short, plain-language sentences describing user-facing changes. No crate names, file paths, or implementation details — the in-app update dialog renders those bullets directly.
+3. **Commit.** Stage the version bump, `.github/release-notes.md`, and any release changes. Let the pre-commit hook pass (`cargo fmt`, `clippy`, workspace tests, and `rust-doctor`); do not use `--no-verify`. Use the message format `Ship x.y.z with <short user-facing why>.`.
+4. **Tag and push.** Pushing the `v*` tag triggers `.github/workflows/release.yml`:
+
+   ```bash
+   git tag "vX.Y.Z"
+   git push origin HEAD
+   git push origin "vX.Y.Z"
+   ```
+
+5. **Watch CI until the GitHub release exists.**
+
+   ```bash
+   gh run list --workflow=release.yml --limit 5
+   gh run view <id> --json conclusion,status,jobs
+   gh release view "vX.Y.Z"
+   ```
+
+   If a job fails with a transient runner/network issue, rerun it with `gh run rerun <id> --failed`. If it is a real error, fix it on the branch, commit again (step 3), force-move only the tag (`git tag -f "vX.Y.Z"` and `git push -f origin "vX.Y.Z"`), and watch the new run. Never force-push the branch.
+
+A release is done when `gh release view "vX.Y.Z"` shows the notes from `.github/release-notes.md` and all four archives:
+
+- `pudduscroll-windows-x86_64.zip`
+- `pudduscroll-linux-x86_64.tar.gz`
+- `pudduscroll-macos-aarch64.zip`
+- `pudduscroll-macos-x86_64.zip`
+
 ## Layout
 
 PudduScroll is a Rust app. Placement, crop, layering, clipping, and export live in `pudduscroll-core` and are covered by `cargo test`. The window is an eframe/egui binary. The display crate reads the monitor profile used for on-screen color.

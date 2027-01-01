@@ -175,13 +175,11 @@ struct EstimateMsg {
 }
 
 enum EstimateUpdate {
-    Decoding { done: usize, total: usize },
     Slide { done: usize, total: usize },
     Ready(EstimateMsg),
 }
 
 enum ExportUpdate {
-    Decoding { done: usize, total: usize },
     Exporting { done: usize, total: usize },
     Saving,
     Finished(Result<String, String>),
@@ -189,12 +187,14 @@ enum ExportUpdate {
 
 struct PhotoAsset {
     texture: egui::TextureHandle,
+    uid: u64,
 }
 
 #[derive(Clone, Copy)]
 enum DecodeTarget {
     Frame { carousel_id: u64, frame_id: FrameId },
     DiskFrame { carousel_id: u64, frame_id: FrameId },
+    TrayPhoto { carousel_id: u64, frame_id: FrameId },
 }
 
 #[expect(
@@ -212,6 +212,14 @@ enum IncomingPhoto {
         target: DecodeTarget,
         result: Result<Blob, String>,
     },
+    FrameProxy {
+        carousel_id: u64,
+        frame_id: FrameId,
+        token: u64,
+        uid: u64,
+        name: String,
+        result: Result<Arc<RgbaImage>, String>,
+    },
     PhonePreview {
         revision: u64,
         index: usize,
@@ -226,7 +234,7 @@ enum IncomingPhoto {
     LibraryThumb {
         carousel_id: u64,
         photo_id: u64,
-        image: RgbaImage,
+        image: Result<RgbaImage, String>,
     },
 }
 
@@ -235,6 +243,7 @@ enum PendingUpload {
         carousel_id: u64,
         frame_id: FrameId,
         token: u64,
+        uid: u64,
         name: String,
         proxy: Arc<RgbaImage>,
     },

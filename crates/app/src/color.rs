@@ -79,14 +79,14 @@ fn note_native_display(frame: &eframe::Frame) {
     *lock(&MONITOR) = Some(token);
 }
 
-pub(crate) fn for_display(proxy: &Arc<RgbaImage>, source: Option<&[u8]>) -> Arc<RgbaImage> {
+pub(crate) fn for_display(proxy: RgbaImage, source: Option<&[u8]>) -> RgbaImage {
     match canvas() {
-        Canvas::Profile(profile) => Arc::new(adapt(proxy, source, Some(profile.as_ref()))),
+        Canvas::Profile(profile) => adapt(&proxy, source, Some(profile.as_ref())),
         Canvas::Srgb => {
             if source.is_none() {
-                Arc::clone(proxy)
+                proxy
             } else {
-                Arc::new(adapt_srgb(proxy, source))
+                adapt_srgb(&proxy, source)
             }
         }
     }

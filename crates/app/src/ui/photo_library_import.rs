@@ -1,8 +1,7 @@
 use std::collections::HashSet;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui;
@@ -10,7 +9,9 @@ use image::RgbaImage;
 
 use super::{IncomingPhoto, PudduScrollApp, Route};
 use crate::host::PickedFile;
-use crate::library::{Blob, LibraryPhoto, make_library_thumbnail};
+use crate::library::{Blob, LibraryPhoto, NewLibraryPhoto, make_library_thumbnail};
+
+static IMPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SUPPORTED_EXTS: &[&str] = &["jpg", "jpeg", "webp", "png"];
 
@@ -31,7 +32,8 @@ pub(super) enum LibraryImportMsg {
     Item {
         job_id: u64,
         carousel_id: u64,
-        blob: Blob,
+        photo: NewLibraryPhoto,
+        staged: PathBuf,
         thumb: RgbaImage,
     },
     Failed {
@@ -94,11 +96,12 @@ impl PudduScrollApp {
                 LibraryImportMsg::Item {
                     job_id,
                     carousel_id,
-                    blob,
+                    photo,
+                    staged,
                     thumb,
                 } if job_id == state.job_id => {
                     state.done += 1;
-                    self.insert_imported_photo(ctx, carousel_id, blob, &thumb);
+                    self.insert_imported_photo(ctx, carousel_id, photo, &staged, &thumb);
                 }
                 LibraryImportMsg::Failed { job_id } if job_id == state.job_id => {
                     state.done += 1;
@@ -129,11 +132,17 @@ impl PudduScrollApp {
         &mut self,
         ctx: &egui::Context,
         carousel_id: u64,
-        blob: Blob,
+        photo: NewLibraryPhoto,
+        staged: &Path,
         thumb: &RgbaImage,
     ) {
-        let Some(photo_id) = self.library.add_library_photo(carousel_id, blob) else {
-            return;
+        let photo_id = match self.library.add_library_photo(carousel_id, photo, staged) {
+            Ok(photo_id) => photo_id,
+            Err(error) => {
+                let _ = crate::disk::remove_file(staged);
+                self.toast(error);
+                return;
+            }
         };
         let color = egui::ColorImage::from_rgba_unmultiplied(
             [thumb.width() as usize, thumb.height() as usize],
@@ -218,7 +227,7 @@ impl PudduScrollApp {
                 carousel
                     .library_photos
                     .iter()
-                    .filter_map(|item| item.blob.source.clone())
+                    .filter_map(|item| item.source.clone())
                     .collect()
             })
             .unwrap_or_default()
@@ -235,13 +244,14 @@ impl PudduScrollApp {
             return Some(handle.id());
         }
         if self.library_thumb_pending.insert(key) {
-            let blob = item.blob.clone();
+            let photo = item.clone();
             let photo_id = item.id;
             let max_edge = thumbnail_max_edge(ctx, self.settings.library_thumb_size);
             let tx = self.photo_tx.clone();
             let repaint = ctx.clone();
             crate::host::spawn(move || {
-                let image = make_library_thumbnail(&blob, max_edge);
+                let image = crate::library::load_library_photo(carousel_id, &photo)
+                    .map(|blob| make_library_thumbnail(&blob, max_edge));
                 let _ = tx.send(IncomingPhoto::LibraryThumb {
                     carousel_id,
                     photo_id,
@@ -269,21 +279,41 @@ fn dedup_picked_files(picked: Vec<PickedFile>, mut seen: HashSet<String>) -> Vec
     queue
 }
 
+fn stage_imported_blob(
+    job: &ImportJob,
+    blob: &Blob,
+) -> Result<(NewLibraryPhoto, PathBuf, RgbaImage), String> {
+    let seq = IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = crate::library::import_staging_path(job.job_id, seq, &blob.ext);
+    if let Some(parent) = staged.parent() {
+        crate::disk::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let bytes = blob.read_bytes()?;
+    crate::disk::write(&staged, bytes.as_ref()).map_err(|error| error.to_string())?;
+    let thumb = make_library_thumbnail(blob, job.max_edge);
+    let photo = NewLibraryPhoto {
+        name: blob.name.clone(),
+        ext: blob.ext.clone(),
+        width: blob.width,
+        height: blob.height,
+        source: blob.source.clone(),
+    };
+    Ok((photo, staged, thumb))
+}
+
 fn import_one_item(job: &ImportJob, item: &PickedFile) {
     let result = match item {
         PickedFile::Path(path) => crate::library::load_library_blob(path),
         PickedFile::Bytes { name, bytes } => crate::library::blob_from_bytes(name, bytes.clone()),
     };
-    let msg = match result {
-        Ok(blob) => {
-            let thumb = make_library_thumbnail(&blob, job.max_edge);
-            LibraryImportMsg::Item {
-                job_id: job.job_id,
-                carousel_id: job.carousel_id,
-                blob,
-                thumb,
-            }
-        }
+    let msg = match result.and_then(|blob| stage_imported_blob(job, &blob)) {
+        Ok((photo, staged, thumb)) => LibraryImportMsg::Item {
+            job_id: job.job_id,
+            carousel_id: job.carousel_id,
+            photo,
+            staged,
+            thumb,
+        },
         Err(_) => LibraryImportMsg::Failed { job_id: job.job_id },
     };
     let _ = job.tx.send(msg);
@@ -316,7 +346,7 @@ fn run_import_queue(job: &ImportJob, queue: &[PickedFile]) {
     use std::sync::atomic::AtomicUsize;
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()
-        .map_or(4, |count| count.get().min(8))
+        .map_or(2, |count| count.get().clamp(1, 3))
         .min(queue.len());
     std::thread::scope(|scope| {
         for _ in 0..workers {

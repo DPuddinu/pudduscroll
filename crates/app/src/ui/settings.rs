@@ -238,7 +238,7 @@ impl PudduScrollApp {
             self.rebind = None;
             return;
         }
-        self.export_open = false;
+        self.close_export_modal();
         self.link_open = false;
         self.create_open = false;
         self.about_open = false;

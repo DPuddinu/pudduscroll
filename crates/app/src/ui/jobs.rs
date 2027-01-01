@@ -7,7 +7,7 @@ use pudduscroll_core::FrameId;
 use web_time::Instant;
 
 use crate::host::PickedFile;
-use crate::library::{Library, blob_from_bytes, load_blob};
+use crate::library::{Library, blob_from_bytes, load_blob_in_memory};
 
 use super::draw::texture_from_preview;
 use super::{
@@ -153,9 +153,6 @@ impl PudduScrollApp {
         let mut ready = None;
         for update in updates {
             match update {
-                EstimateUpdate::Decoding { done, total } => {
-                    self.estimate_label = format!("Decoding {done} of {total}");
-                }
                 EstimateUpdate::Slide { done, total } => {
                     if done >= self.estimate_done {
                         self.estimate_done = done;
@@ -179,9 +176,6 @@ impl PudduScrollApp {
         let mut finished = None;
         for update in updates {
             match update {
-                ExportUpdate::Decoding { done, total } => {
-                    self.status = format!("Decoding {done} of {total}");
-                }
                 ExportUpdate::Exporting { done, total } => {
                     if done >= self.export_done {
                         self.export_done = done;
@@ -241,6 +235,14 @@ impl PudduScrollApp {
                 target,
                 result,
             } => self.apply_decoded(token, target, result),
+            IncomingPhoto::FrameProxy {
+                carousel_id,
+                frame_id,
+                token,
+                uid,
+                name,
+                result,
+            } => self.apply_frame_proxy(carousel_id, frame_id, token, uid, name, result),
             IncomingPhoto::PhonePreview {
                 revision,
                 index,
@@ -254,55 +256,118 @@ impl PudduScrollApp {
                     });
                 }
             }
-            IncomingPhoto::Saved { generation, result } => match result {
-                Ok(()) => self.library.stored_generation(generation),
-                Err(error) => self.toast(error),
-            },
-            IncomingPhoto::Shared(result) => {
-                self.sharing = false;
-                match result {
-                    Ok(message) => self.status = message,
-                    Err(error) => {
-                        self.status.clear();
-                        self.toast(error);
-                    }
-                }
-            }
-            IncomingPhoto::Imported(result) => {
-                self.importing = false;
-                let Some(result) = result else {
-                    self.status.clear();
-                    return;
-                };
-                match result {
-                    Ok(carousel) => {
-                        let name = carousel.name.clone();
-                        self.library.import_carousel(carousel);
-                        self.note_geometry();
-                        self.status = format!("{name} imported");
-                    }
-                    Err(error) => {
-                        self.status.clear();
-                        self.toast(error);
-                    }
-                }
-            }
+            IncomingPhoto::Saved { generation, result } => self.apply_saved(generation, result),
+            IncomingPhoto::Shared(result) => self.apply_shared(result),
+            IncomingPhoto::Imported(result) => self.apply_imported(result),
             IncomingPhoto::LibraryThumb {
                 carousel_id,
                 photo_id,
                 image,
-            } => {
-                if self.route == Route::Carousel(carousel_id)
-                    && self
-                        .library_thumb_pending
-                        .contains(&(carousel_id, photo_id))
-                {
-                    self.pending_uploads.push_back(PendingUpload::LibraryThumb {
+            } => self.apply_library_thumb(carousel_id, photo_id, image),
+        }
+    }
+
+    fn apply_frame_proxy(
+        &mut self,
+        carousel_id: u64,
+        frame_id: FrameId,
+        token: u64,
+        uid: u64,
+        name: String,
+        result: Result<Arc<image::RgbaImage>, String>,
+    ) {
+        if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
+            return;
+        }
+        match result {
+            Ok(proxy) => {
+                if self.route == Route::Carousel(carousel_id) {
+                    self.pending_uploads.push_back(PendingUpload::Frame {
                         carousel_id,
-                        photo_id,
-                        image,
+                        frame_id,
+                        token,
+                        uid,
+                        name,
+                        proxy,
                     });
+                } else {
+                    self.loading.remove(&(carousel_id, frame_id));
                 }
+            }
+            Err(error) => {
+                self.loading.remove(&(carousel_id, frame_id));
+                self.toast(error);
+            }
+        }
+    }
+
+    fn apply_saved(&mut self, generation: u64, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.library
+                    .stored_generation(generation, &crate::library::library_directory());
+                #[cfg(not(target_arch = "wasm32"))]
+                self.release_history_saved_bytes();
+            }
+            Err(error) => self.toast(error),
+        }
+    }
+
+    fn apply_shared(&mut self, result: Result<String, String>) {
+        self.sharing = false;
+        match result {
+            Ok(message) => self.status = message,
+            Err(error) => {
+                self.status.clear();
+                self.toast(error);
+            }
+        }
+    }
+
+    fn apply_imported(&mut self, result: Option<Result<crate::library::Carousel, String>>) {
+        self.importing = false;
+        let Some(result) = result else {
+            self.status.clear();
+            return;
+        };
+        match result {
+            Ok(carousel) => {
+                let name = carousel.name.clone();
+                self.library.import_carousel(carousel);
+                self.note_geometry();
+                self.status = format!("{name} imported");
+            }
+            Err(error) => {
+                self.status.clear();
+                self.toast(error);
+            }
+        }
+    }
+
+    fn apply_library_thumb(
+        &mut self,
+        carousel_id: u64,
+        photo_id: u64,
+        image: Result<image::RgbaImage, String>,
+    ) {
+        if self.route != Route::Carousel(carousel_id)
+            || !self
+                .library_thumb_pending
+                .contains(&(carousel_id, photo_id))
+        {
+            return;
+        }
+        match image {
+            Ok(image) => {
+                self.pending_uploads.push_back(PendingUpload::LibraryThumb {
+                    carousel_id,
+                    photo_id,
+                    image,
+                });
+            }
+            Err(error) => {
+                self.library_thumb_pending.remove(&(carousel_id, photo_id));
+                self.toast(error);
             }
         }
     }
@@ -340,6 +405,7 @@ impl PudduScrollApp {
                 carousel_id,
                 frame_id,
             } => (carousel_id, frame_id),
+            DecodeTarget::TrayPhoto { .. } => return,
         };
         if self.loading.contains_key(&(carousel_id, frame_id)) {
             return;
@@ -349,7 +415,7 @@ impl PudduScrollApp {
         let tx = self.photo_tx.clone();
         crate::host::spawn(move || {
             let result = match picked {
-                PickedFile::Path(path) => load_blob(&path),
+                PickedFile::Path(path) => load_blob_in_memory(&path),
                 PickedFile::Bytes { name, bytes } => blob_from_bytes(&name, bytes),
             };
             let _ = tx.send(IncomingPhoto::Decoded {
@@ -366,30 +432,40 @@ impl PudduScrollApp {
         target: DecodeTarget,
         result: Result<crate::library::Blob, String>,
     ) {
-        let (carousel_id, frame_id, from_disk) = match target {
+        let (carousel_id, frame_id) = match target {
             DecodeTarget::Frame {
                 carousel_id,
                 frame_id,
-            } => (carousel_id, frame_id, false),
-            DecodeTarget::DiskFrame {
+            }
+            | DecodeTarget::DiskFrame {
                 carousel_id,
                 frame_id,
-            } => (carousel_id, frame_id, true),
+            }
+            | DecodeTarget::TrayPhoto {
+                carousel_id,
+                frame_id,
+            } => (carousel_id, frame_id),
         };
         if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
             return;
         }
         match result {
             Ok(blob) => {
-                let placed = if from_disk {
-                    self.finish_disk_photo(carousel_id, frame_id, token, blob)
-                } else {
-                    self.finish_frame_photo(carousel_id, frame_id, token, blob)
+                let placed = match target {
+                    DecodeTarget::Frame { .. } => {
+                        self.finish_frame_photo(carousel_id, frame_id, token, blob)
+                    }
+                    DecodeTarget::DiskFrame { .. } => {
+                        self.finish_disk_photo(carousel_id, frame_id, token, blob)
+                    }
+                    DecodeTarget::TrayPhoto { .. } => {
+                        self.finish_tray_photo(carousel_id, frame_id, token, blob)
+                    }
                 };
                 if !placed {
                     self.loading.remove(&(carousel_id, frame_id));
                 }
-                if !from_disk {
+                if matches!(target, DecodeTarget::Frame { .. }) {
                     self.finish_paste_job(token, frame_id, placed);
                 }
             }
@@ -397,11 +473,45 @@ impl PudduScrollApp {
                 self.loading.remove(&(carousel_id, frame_id));
                 self.status.clear();
                 self.toast(error);
-                if !from_disk {
+                if matches!(target, DecodeTarget::Frame { .. }) {
                     self.finish_paste_job(token, frame_id, false);
                 }
             }
         }
+    }
+
+    fn finish_tray_photo(
+        &mut self,
+        carousel_id: u64,
+        frame_id: FrameId,
+        token: u64,
+        blob: crate::library::Blob,
+    ) -> bool {
+        let exists = self.library.carousels.iter().any(|carousel| {
+            carousel.id == carousel_id && carousel.layout.frame(frame_id).is_some()
+        });
+        if !exists {
+            return false;
+        }
+        let name = blob.name.clone();
+        let uid = blob.uid;
+        let proxy = blob.screen();
+        self.library.set_photo(carousel_id, frame_id, blob);
+        let queued = self.route == Route::Carousel(carousel_id);
+        if queued {
+            self.pending_uploads.push_back(PendingUpload::Frame {
+                carousel_id,
+                frame_id,
+                token,
+                uid,
+                name: name.clone(),
+                proxy,
+            });
+            self.selected = Some(frame_id);
+        }
+        self.status = format!("{name} placed");
+        self.note_geometry();
+        queued
     }
 
     pub(super) fn finish_frame_photo(
@@ -418,6 +528,7 @@ impl PudduScrollApp {
             return false;
         }
         let name = blob.name.clone();
+        let uid = blob.uid;
         let proxy = blob.screen();
         self.checkpoint();
         self.library.set_photo(carousel_id, frame_id, blob);
@@ -427,6 +538,7 @@ impl PudduScrollApp {
                 carousel_id,
                 frame_id,
                 token,
+                uid,
                 name: name.clone(),
                 proxy,
             });
@@ -456,6 +568,7 @@ impl PudduScrollApp {
             return false;
         }
         let name = blob.name.clone();
+        let uid = blob.uid;
         let proxy = blob.screen();
         carousel.photos.insert(frame_id, blob);
         if self.route != Route::Carousel(carousel_id) {
@@ -465,12 +578,15 @@ impl PudduScrollApp {
             carousel_id,
             frame_id,
             token,
+            uid,
             name,
             proxy,
         });
         true
     }
+}
 
+impl PudduScrollApp {
     pub(super) fn queue_cover(&mut self, template_id: u64, proxy: Arc<image::RgbaImage>) {
         let token = self.next_token();
         self.cover_pending.insert(template_id, token);
@@ -495,107 +611,149 @@ impl PudduScrollApp {
                 carousel_id,
                 frame_id,
                 token,
+                uid,
                 name,
                 proxy,
-            } => {
-                if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
-                    return false;
-                }
-                if self.route != Route::Carousel(carousel_id) {
-                    self.loading.remove(&(carousel_id, frame_id));
-                    return false;
-                }
-                let texture = texture_from_preview(ctx, &name, &proxy);
-                self.assets.insert(frame_id, PhotoAsset { texture });
-                self.loading.remove(&(carousel_id, frame_id));
-                true
-            }
+            } => self.upload_frame(ctx, carousel_id, frame_id, token, uid, &name, &proxy),
             PendingUpload::Cover {
                 template_id,
                 token,
                 proxy,
-            } => {
-                if self.cover_pending.get(&template_id) != Some(&token) {
-                    return false;
-                }
-                let present = self
-                    .library
-                    .templates
-                    .iter()
-                    .any(|template| template.id == template_id)
-                    || self
-                        .library
-                        .carousels
-                        .iter()
-                        .any(|carousel| carousel.id == template_id);
-                if present {
-                    self.cover_textures.insert(
-                        template_id,
-                        texture_from_preview(ctx, format!("cover-{template_id}"), &proxy),
-                    );
-                }
-                self.cover_pending.remove(&template_id);
-                present
-            }
+            } => self.upload_cover(ctx, template_id, token, &proxy),
             PendingUpload::Phone {
                 revision,
                 index,
                 image,
-            } => {
-                let current = self.preview_job == Some((revision, index));
-                if !self.export_open
-                    || self.geometry_revision != revision
-                    || self.preview_index != index
-                {
-                    if current {
-                        self.preview_job = None;
-                    }
-                    return false;
-                }
-                self.preview_texture = Some(texture_from_preview(
-                    ctx,
-                    format!("preview-{revision}-{index}"),
-                    &image,
-                ));
-                self.preview_key = Some((revision, index));
-                self.preview_job = None;
-                true
-            }
+            } => self.upload_phone(ctx, revision, index, &image),
             PendingUpload::LibraryThumb {
                 carousel_id,
                 photo_id,
                 image,
-            } => {
-                let key = (carousel_id, photo_id);
-                if !self.library_thumb_pending.remove(&key) {
-                    return false;
-                }
-                if self.route != Route::Carousel(carousel_id) {
-                    return false;
-                }
-                let present = self
-                    .library
-                    .carousels
-                    .iter()
-                    .find(|carousel| carousel.id == carousel_id)
-                    .is_some_and(|carousel| {
-                        carousel
-                            .library_photos
-                            .iter()
-                            .any(|item| item.id == photo_id)
-                    });
-                if present {
-                    let texture =
-                        texture_from_preview(ctx, format!("lib-{carousel_id}-{photo_id}"), &image);
-                    self.library_textures.insert(key, texture);
-                }
-                present
-            }
+            } => self.upload_library_thumb(ctx, carousel_id, photo_id, &image),
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors PendingUpload::Frame fields directly"
+    )]
+    fn upload_frame(
+        &mut self,
+        ctx: &egui::Context,
+        carousel_id: u64,
+        frame_id: FrameId,
+        token: u64,
+        uid: u64,
+        name: &str,
+        proxy: &image::RgbaImage,
+    ) -> bool {
+        if self.loading.get(&(carousel_id, frame_id)) != Some(&token) {
+            return false;
+        }
+        if self.route != Route::Carousel(carousel_id) {
+            self.loading.remove(&(carousel_id, frame_id));
+            return false;
+        }
+        let texture = texture_from_preview(ctx, name, proxy);
+        self.assets.insert(frame_id, PhotoAsset { texture, uid });
+        self.loading.remove(&(carousel_id, frame_id));
+        if let Some(carousel) = self
+            .library
+            .carousels
+            .iter_mut()
+            .find(|carousel| carousel.id == carousel_id)
+            && let Some(blob) = carousel.photos.get_mut(&frame_id)
+            && blob.uid == uid
+        {
+            blob.release_proxy();
+        }
+        true
+    }
+
+    fn upload_cover(
+        &mut self,
+        ctx: &egui::Context,
+        template_id: u64,
+        token: u64,
+        proxy: &image::RgbaImage,
+    ) -> bool {
+        if self.cover_pending.get(&template_id) != Some(&token) {
+            return false;
+        }
+        let present = self
+            .library
+            .templates
+            .iter()
+            .any(|template| template.id == template_id)
+            || self
+                .library
+                .carousels
+                .iter()
+                .any(|carousel| carousel.id == template_id);
+        if present {
+            self.cover_textures.insert(
+                template_id,
+                texture_from_preview(ctx, format!("cover-{template_id}"), proxy),
+            );
+        }
+        self.cover_pending.remove(&template_id);
+        present
+    }
+
+    fn upload_phone(
+        &mut self,
+        ctx: &egui::Context,
+        revision: u64,
+        index: usize,
+        image: &image::RgbaImage,
+    ) -> bool {
+        let current = self.preview_job == Some((revision, index));
+        if !self.export_open || self.geometry_revision != revision || self.preview_index != index {
+            if current {
+                self.preview_job = None;
+            }
+            return false;
+        }
+        self.preview_texture = Some(texture_from_preview(
+            ctx,
+            format!("preview-{revision}-{index}"),
+            image,
+        ));
+        self.preview_key = Some((revision, index));
+        self.preview_job = None;
+        true
+    }
+
+    fn upload_library_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        carousel_id: u64,
+        photo_id: u64,
+        image: &image::RgbaImage,
+    ) -> bool {
+        let key = (carousel_id, photo_id);
+        if !self.library_thumb_pending.remove(&key) || self.route != Route::Carousel(carousel_id) {
+            return false;
+        }
+        let present = self
+            .library
+            .carousels
+            .iter()
+            .find(|carousel| carousel.id == carousel_id)
+            .is_some_and(|carousel| {
+                carousel
+                    .library_photos
+                    .iter()
+                    .any(|item| item.id == photo_id)
+            });
+        if present {
+            let texture = texture_from_preview(ctx, format!("lib-{carousel_id}-{photo_id}"), image);
+            self.library_textures.insert(key, texture);
+        }
+        present
+    }
+
     pub(super) fn reload_assets(&mut self, ctx: &egui::Context) {
-        self.assets.clear();
         self.library_thumb_pending.clear();
         self.pending_uploads.retain(|pending| {
             !matches!(
@@ -604,6 +762,7 @@ impl PudduScrollApp {
             )
         });
         let Route::Carousel(carousel_id) = self.route else {
+            self.assets.clear();
             return;
         };
         let Some(carousel) = self
@@ -612,13 +771,27 @@ impl PudduScrollApp {
             .iter()
             .find(|carousel| carousel.id == carousel_id)
         else {
+            self.assets.clear();
             return;
         };
-        let loaded: Vec<(FrameId, String, Arc<image::RgbaImage>)> = carousel
-            .photos
-            .iter()
-            .map(|(frame_id, blob)| (*frame_id, blob.name.clone(), blob.screen()))
-            .collect();
+        self.assets.retain(|frame_id, asset| {
+            carousel
+                .photos
+                .get(frame_id)
+                .is_some_and(|blob| blob.uid == asset.uid)
+        });
+        let mut loaded = Vec::new();
+        let mut reload_proxy = Vec::new();
+        for (frame_id, blob) in &carousel.photos {
+            if self.assets.contains_key(frame_id) {
+                continue;
+            }
+            if let Some(proxy) = blob.proxy() {
+                loaded.push((*frame_id, blob.uid, blob.name.clone(), proxy));
+            } else {
+                reload_proxy.push((*frame_id, blob.uid, blob.name.clone(), blob.image_source()));
+            }
+        }
         let missing: Vec<(FrameId, crate::library::PhotoDisk, String)> = carousel
             .disk
             .iter()
@@ -635,7 +808,7 @@ impl PudduScrollApp {
                 (*frame_id, meta.clone(), name)
             })
             .collect();
-        for (frame_id, name, proxy) in loaded {
+        for (frame_id, uid, name, proxy) in loaded {
             if self.loading.contains_key(&(carousel_id, frame_id)) {
                 continue;
             }
@@ -645,11 +818,12 @@ impl PudduScrollApp {
                 carousel_id,
                 frame_id,
                 token,
+                uid,
                 name,
                 proxy,
             });
         }
-        for (frame_id, meta, name) in missing {
+        for (frame_id, uid, name, source) in reload_proxy {
             if self.loading.contains_key(&(carousel_id, frame_id)) {
                 continue;
             }
@@ -657,6 +831,49 @@ impl PudduScrollApp {
             self.loading.insert((carousel_id, frame_id), token);
             let tx = self.photo_tx.clone();
             crate::host::spawn(move || {
+                let result = crate::library::decode_display_proxy(&source);
+                let _ = tx.send(IncomingPhoto::FrameProxy {
+                    carousel_id,
+                    frame_id,
+                    token,
+                    uid,
+                    name,
+                    result,
+                });
+            });
+        }
+        let mut queued_missing = Vec::new();
+        for (frame_id, meta, name) in missing {
+            if self.loading.contains_key(&(carousel_id, frame_id)) {
+                continue;
+            }
+            let token = self.next_token();
+            self.loading.insert((carousel_id, frame_id), token);
+            queued_missing.push((frame_id, meta, name, token));
+        }
+        if !queued_missing.is_empty() {
+            let tx = self.photo_tx.clone();
+            crate::host::spawn(move || {
+                load_missing_frames_bounded(carousel_id, queued_missing, &tx);
+            });
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn load_missing_frames_bounded(
+    carousel_id: u64,
+    jobs: Vec<(FrameId, crate::library::PhotoDisk, String, u64)>,
+    tx: &std::sync::mpsc::Sender<IncomingPhoto>,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::Mutex;
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |count| count.get().clamp(1, 3))
+            .min(jobs.len());
+        if workers <= 1 {
+            for (frame_id, meta, name, token) in jobs {
                 let result = crate::library::load_frame_photo(carousel_id, frame_id, &meta, &name);
                 let _ = tx.send(IncomingPhoto::Decoded {
                     token,
@@ -666,9 +883,50 @@ impl PudduScrollApp {
                     },
                     result,
                 });
+            }
+            return;
+        }
+        let queue = Mutex::new(jobs.into_iter());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let queue = &queue;
+                scope.spawn(move || {
+                    loop {
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .next();
+                        let Some((frame_id, meta, name, token)) = next else {
+                            break;
+                        };
+                        let result =
+                            crate::library::load_frame_photo(carousel_id, frame_id, &meta, &name);
+                        let _ = tx.send(IncomingPhoto::Decoded {
+                            token,
+                            target: DecodeTarget::DiskFrame {
+                                carousel_id,
+                                frame_id,
+                            },
+                            result,
+                        });
+                    }
+                });
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (frame_id, meta, name, token) in jobs {
+            let result = crate::library::load_frame_photo(carousel_id, frame_id, &meta, &name);
+            let _ = tx.send(IncomingPhoto::Decoded {
+                token,
+                target: DecodeTarget::DiskFrame {
+                    carousel_id,
+                    frame_id,
+                },
+                result,
             });
         }
-        ctx.request_repaint();
     }
 }
 

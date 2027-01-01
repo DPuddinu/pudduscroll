@@ -12,7 +12,7 @@ use image::{
 
 use crate::{
     DEFAULT_EXPORT_WIDTH, Document, FrameId, FrameImages, ImageMap, Layout, PROXY_LONG_EDGE,
-    render_canvas, render_layout, shrink_long_edge,
+    frame_intersects_canvas, render_canvas, render_layout, shrink_long_edge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,7 +205,8 @@ pub fn decode_frame_images<S: BuildHasher>(
 ) -> Result<FrameImages, ExportError> {
     let jobs: Vec<(FrameId, &[u8])> = encoded.iter().map(|(id, bytes)| (*id, &**bytes)).collect();
     let total = jobs.len();
-    if export_workers(total) == 1 {
+    let workers = export_workers(total).min(3);
+    if workers == 1 {
         let mut images = FrameImages::with_capacity(total);
         for (done, (id, bytes)) in jobs.into_iter().enumerate() {
             images.insert(id, Arc::new(image_from_bytes(bytes)?));
@@ -217,7 +218,7 @@ pub fn decode_frame_images<S: BuildHasher>(
     let finished = &AtomicUsize::new(0);
     let jobs = &jobs;
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..export_workers(total))
+        let workers: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(move || -> Result<Vec<(FrameId, RgbaImage)>, ExportError> {
                     let mut part = Vec::new();
@@ -320,6 +321,47 @@ pub fn export_layout_canvases_with(
             return Err(ExportError::Encode("missing canvas".to_string()));
         };
         canvases.push(canvas);
+    }
+    Ok(canvases)
+}
+
+pub fn export_layout_canvases_streaming<F>(
+    layout: &Layout,
+    settings: ExportSettings,
+    load_frame: F,
+    on_slide: &(impl Fn(usize, usize) + Sync),
+) -> Result<Vec<EncodedCanvas>, ExportError>
+where
+    F: Fn(FrameId) -> Result<Option<Arc<[u8]>>, ExportError>,
+{
+    let count = layout.canvas_count;
+    let ratio = layout.ratio.value();
+    let mut last_canvas: HashMap<FrameId, usize> = HashMap::new();
+    let mut per_canvas: Vec<Vec<FrameId>> = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut ids = Vec::new();
+        for frame in &layout.frames {
+            if frame.photo.is_some() && frame_intersects_canvas(frame, index, ratio) {
+                ids.push(frame.id);
+                last_canvas.insert(frame.id, index);
+            }
+        }
+        per_canvas.push(ids);
+    }
+
+    let mut cache: FrameImages = FrameImages::new();
+    let mut canvases = Vec::with_capacity(count);
+    for (index, ids) in per_canvas.into_iter().enumerate() {
+        for frame_id in ids {
+            if !cache.contains_key(&frame_id)
+                && let Some(bytes) = load_frame(frame_id)?
+            {
+                cache.insert(frame_id, Arc::new(image_from_bytes(&bytes)?));
+            }
+        }
+        canvases.push(encode_layout_canvas(layout, &cache, settings, index)?);
+        cache.retain(|frame_id, _| last_canvas.get(frame_id).is_some_and(|&last| last > index));
+        on_slide(index + 1, count);
     }
     Ok(canvases)
 }

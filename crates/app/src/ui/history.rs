@@ -1,11 +1,10 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use pudduscroll_core::{FrameId, Layout};
 use web_time::Instant;
 
-use crate::library::Blob;
+use crate::library::{Blob, PhotoDisk};
 
 pub(super) const HISTORY_WINDOW: Duration = Duration::from_millis(700);
 
@@ -17,9 +16,23 @@ pub(super) enum HistoryKind {
 }
 
 #[derive(Clone)]
+pub(super) struct HistoryPhoto(pub(super) Blob);
+
+impl HistoryPhoto {
+    pub(super) fn from_blob(blob: &Blob) -> Self {
+        Self(blob.without_proxy())
+    }
+
+    pub(super) fn into_blob(self) -> Blob {
+        self.0
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Edit {
     pub(super) layout: Layout,
-    pub(super) photos: HashMap<FrameId, Blob>,
+    pub(super) photos: HashMap<FrameId, HistoryPhoto>,
+    pub(super) disk: HashMap<FrameId, PhotoDisk>,
     pub(super) grid_cells: i32,
 }
 
@@ -27,7 +40,7 @@ impl Edit {
     pub(super) fn differs(&self, other: &Self) -> bool {
         self.layout != other.layout
             || self.grid_cells != other.grid_cells
-            || photo_stamp(&self.photos) != photo_stamp(&other.photos)
+            || history_photo_stamp(&self.photos) != history_photo_stamp(&other.photos)
     }
 }
 
@@ -85,6 +98,11 @@ impl<T> EditHistory<T> {
         self.open = None;
         transfer_step(&mut self.redo, &mut self.undo, self.limit, current)
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.undo.iter_mut().chain(self.redo.iter_mut())
+    }
 }
 
 fn transfer_step<T>(from: &mut Vec<T>, to: &mut Vec<T>, limit: usize, current: T) -> Option<T> {
@@ -101,13 +119,45 @@ fn trim<T>(stack: &mut Vec<T>, limit: usize) {
     }
 }
 
-pub(super) fn photo_stamp(photos: &HashMap<FrameId, Blob>) -> Vec<(u64, usize)> {
-    let mut stamp: Vec<_> = photos
-        .iter()
-        .map(|(id, blob)| (id.0, Arc::as_ptr(&blob.bytes).cast::<u8>() as usize))
-        .collect();
+fn sorted_stamp<T>(photos: &HashMap<FrameId, T>, uid: impl Fn(&T) -> u64) -> Vec<(u64, u64)> {
+    let mut stamp: Vec<_> = photos.iter().map(|(id, item)| (id.0, uid(item))).collect();
     stamp.sort_unstable();
     stamp
+}
+
+pub(super) fn history_photo_stamp(photos: &HashMap<FrameId, HistoryPhoto>) -> Vec<(u64, u64)> {
+    sorted_stamp(photos, |photo| photo.0.uid)
+}
+
+pub(super) fn photo_stamp(photos: &HashMap<FrameId, Blob>) -> Vec<(u64, u64)> {
+    sorted_stamp(photos, |blob| blob.uid)
+}
+
+pub(super) fn default_snapshot_name() -> String {
+    let secs = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let days = (secs / 86_400) as i32;
+    let tod = secs % 86_400;
+    let hh = tod / 3_600;
+    let mm = (tod % 3_600) / 60;
+    let ss = tod % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{day:02}/{month:02}/{year} {hh:02}:{mm:02}:{ss:02}")
+}
+
+fn civil_from_days(days: i32) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i32 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
 }
 
 #[cfg(test)]

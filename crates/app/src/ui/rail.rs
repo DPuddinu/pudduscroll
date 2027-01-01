@@ -498,10 +498,11 @@ impl PudduScrollApp {
             return;
         }
         let index = self.preview_index;
-        let images = self.proxy_map();
+        let sources = self.preview_sources(index);
         self.preview_job = Some(key);
         let tx = self.photo_tx.clone();
         crate::host::spawn(move || {
+            let images = super::actions::resolve_preview_images(sources);
             let image = render_layout(&layout, index, &images, EXPORT_PREVIEW_WIDTH);
             let _ = tx.send(IncomingPhoto::PhonePreview {
                 revision: key.0,

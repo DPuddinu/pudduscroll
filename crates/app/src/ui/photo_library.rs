@@ -6,8 +6,8 @@ use eframe::egui;
 use super::draw::{screen_to_norm, short_name};
 use super::strip_paint::canvas_screen;
 use super::{
-    ACCENT, BG, COVER_EMPTY, Confirm, HAIRLINE, INK, MUTED, PANEL, PendingUpload, PudduScrollApp,
-    Route, TEXT,
+    ACCENT, BG, COVER_EMPTY, Confirm, DecodeTarget, HAIRLINE, INK, IncomingPhoto, MUTED, PANEL,
+    PudduScrollApp, Route, TEXT,
 };
 use crate::library::LibraryPhoto;
 use crate::settings::{MAX_LIBRARY_THUMB_SIZE, MIN_LIBRARY_THUMB_SIZE};
@@ -67,11 +67,7 @@ impl PudduScrollApp {
             .find(|carousel| carousel.id == carousel_id)
             .map(|carousel| {
                 let items = carousel.library_photos.clone();
-                let used = carousel
-                    .photos
-                    .values()
-                    .filter_map(|blob| blob.source.clone())
-                    .collect();
+                let used = used_library_sources(carousel);
                 (items, used)
             })
             .unwrap_or_default()
@@ -247,7 +243,7 @@ impl PudduScrollApp {
                 egui::Id::unique(("lib-tile", carousel_id, item.id)),
                 egui::Sense::click_and_drag(),
             )
-            .on_hover_text(&item.blob.name);
+            .on_hover_text(&item.name);
         let hit =
             pointer.primary_pressed && pointer.press_pos.is_some_and(|pos| tile.contains(pos));
         if hit {
@@ -272,7 +268,6 @@ impl PudduScrollApp {
         }
         let selected = self.library_selected.contains(&item.id);
         let is_used = item
-            .blob
             .source
             .as_ref()
             .is_some_and(|src| used_sources.contains(src));
@@ -424,7 +419,7 @@ impl PudduScrollApp {
         photo_id: u64,
         pos: egui::Pos2,
     ) {
-        let Some(blob) = self
+        let Some(photo) = self
             .library
             .carousels
             .iter()
@@ -435,7 +430,7 @@ impl PudduScrollApp {
                     .iter()
                     .find(|item| item.id == photo_id)
             })
-            .map(|item| item.blob.clone())
+            .cloned()
         else {
             return;
         };
@@ -481,26 +476,36 @@ impl PudduScrollApp {
         let Some(frame_id) = target_frame else {
             return;
         };
-        let name = blob.name.clone();
-        let proxy = blob.screen();
+        if self.loading.contains_key(&(carousel_id, frame_id)) {
+            return;
+        }
         let token = self.next_token();
         self.loading.insert((carousel_id, frame_id), token);
-        self.library.set_photo(carousel_id, frame_id, blob);
-        self.pending_uploads.push_back(PendingUpload::Frame {
-            carousel_id,
-            frame_id,
-            token,
-            name: name.clone(),
-            proxy,
-        });
-        self.selected = Some(frame_id);
         if placed_outside {
             self.edit_frame = true;
         }
         self.library_panel_focus = false;
-        self.status = format!("{name} placed");
-        self.note_geometry();
+        self.status = format!("Loading {}…", photo.name);
         ctx.request_repaint();
+        let tx = self.photo_tx.clone();
+        crate::host::spawn(move || {
+            let result = crate::library::load_library_photo(carousel_id, &photo);
+            let _ = tx.send(IncomingPhoto::Decoded {
+                token,
+                target: DecodeTarget::TrayPhoto {
+                    carousel_id,
+                    frame_id,
+                },
+                result,
+            });
+        });
+    }
+
+    pub(super) fn clear_library_selection(&mut self) {
+        self.library_panel_focus = false;
+        self.library_selected.clear();
+        self.library_anchor = None;
+        self.library_marquee = None;
     }
 
     pub(super) fn prompt_delete_library_photos(&mut self) {
@@ -538,7 +543,7 @@ fn draw_library_tile(
     let painter = ui.painter();
     if let Some(tex_id) = tex_id {
         painter.rect_filled(thumb_rect, 6.0, COVER_EMPTY);
-        let (w, h) = (item.blob.width as f32, item.blob.height as f32);
+        let (w, h) = (item.width as f32, item.height as f32);
         let aspect = (w / h.max(1.0)).max(0.01);
         let fit = if aspect > 1.0 {
             let iw = thumb_rect.width();
@@ -575,7 +580,7 @@ fn draw_library_tile(
         egui::pos2(tile.right() - 2.0, tile.bottom()),
     );
     let galley = painter.layout_no_wrap(
-        short_name(&item.blob.name),
+        short_name(&item.name),
         egui::FontId::proportional(13.0),
         if selected { ACCENT } else { TEXT },
     );
@@ -614,4 +619,87 @@ fn paint_drag_preview(painter: &egui::Painter, pos: egui::Pos2, tex_id: egui::Te
         egui::Stroke::new(1.5, ACCENT),
         egui::StrokeKind::Inside,
     );
+}
+
+fn used_library_sources(carousel: &crate::library::Carousel) -> HashSet<String> {
+    carousel
+        .layout
+        .frames
+        .iter()
+        .filter(|frame| frame.photo.is_some())
+        .filter_map(|frame| carousel.photos.get(&frame.id))
+        .filter_map(|blob| blob.source.as_deref().filter(|src| !src.is_empty()))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+
+    use image::{ImageFormat, RgbaImage};
+    use pudduscroll_core::{AspectRatio, Layout};
+
+    use super::used_library_sources;
+    use crate::library::{Blob, Carousel, blob_from_bytes};
+
+    fn test_blob(name: &str, source: Option<&str>) -> Blob {
+        let mut bytes = Vec::new();
+        RgbaImage::new(1, 1)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        let mut blob = blob_from_bytes(name, bytes).unwrap();
+        blob.source = source.map(str::to_owned);
+        blob
+    }
+
+    fn test_carousel() -> Carousel {
+        let mut layout = Layout::new(AspectRatio::FOUR_FIVE);
+        layout.add_canvas();
+        Carousel {
+            id: 1,
+            name: "test".to_string(),
+            layout,
+            photos: HashMap::new(),
+            disk: HashMap::new(),
+            cover: None,
+            grid_cells: 4,
+            snapshots: Vec::new(),
+            library_photos: Vec::new(),
+            next_photo_id: 1,
+        }
+    }
+
+    #[test]
+    fn used_sources_only_counts_live_frame_photos() {
+        let mut carousel = test_carousel();
+        let placed = carousel.layout.add_frame(0);
+        carousel.layout.fill_frame(placed, "placed.png", 1, 1);
+        carousel
+            .photos
+            .insert(placed, test_blob("placed.png", Some("/a/placed.png")));
+
+        let empty_frame = carousel.layout.add_frame(0);
+        carousel
+            .photos
+            .insert(empty_frame, test_blob("empty.png", Some("/a/empty.png")));
+
+        let orphan = pudduscroll_core::FrameId(999);
+        carousel
+            .photos
+            .insert(orphan, test_blob("orphan.png", Some("/a/orphan.png")));
+
+        let blank = carousel.layout.add_frame(1);
+        carousel.layout.fill_frame(blank, "blank.png", 1, 1);
+        carousel
+            .photos
+            .insert(blank, test_blob("blank.png", Some("")));
+
+        let used = used_library_sources(&carousel);
+        assert!(used.contains("/a/placed.png"));
+        assert!(!used.contains("/a/empty.png"));
+        assert!(!used.contains("/a/orphan.png"));
+        assert!(!used.contains(""));
+    }
 }

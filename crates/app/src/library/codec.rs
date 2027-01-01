@@ -8,13 +8,14 @@ use pudduscroll_core::{
 };
 
 use super::codec_text::{
-    after_quoted, parse_border_color, parse_flag, parse_photo_placement, parse_photo_size,
-    preset_from, preset_token,
+    after_quoted, next_f32, next_opt_f32, next_opt_flag, parse_border_color, parse_photo_placement,
+    parse_photo_size, parse_quoted, preset_from, preset_token,
 };
 
 use super::{
-    Blob, Carousel, DEFAULT_GRID_CELLS, DiskScope, Library, MAX_GRID_CELLS, PhotoDisk, Snapshot,
-    Template, clamp_grid_cells, load_blob, placeholder_blob, template_cover_file,
+    Blob, Carousel, DEFAULT_GRID_CELLS, DiskScope, Library, LibraryPhoto, MAX_GRID_CELLS,
+    PhotoDisk, Snapshot, Template, clamp_grid_cells, load_blob, placeholder_blob,
+    template_cover_file,
 };
 
 pub(super) fn serialize(library: &Library) -> String {
@@ -33,10 +34,10 @@ pub(super) fn serialize(library: &Library) -> String {
         );
         let _ = writeln!(out, "canvases {}", template.layout.canvas_count);
         let _ = writeln!(out, "cover {}", template.cover.ext);
-        push_frames(&mut out, &template.layout, None);
+        push_frames(&mut out, &template.layout, None, false);
     }
     for carousel in &library.carousels {
-        push_carousel(&mut out, carousel);
+        push_carousel(&mut out, carousel, true);
     }
     out
 }
@@ -45,7 +46,7 @@ pub(super) fn package_text(carousel: &Carousel) -> String {
     let mut out = String::new();
     out.push_str("pudduscroll 1\n");
     let _ = writeln!(out, "next {}", carousel.id.saturating_add(1).max(1));
-    push_carousel(&mut out, carousel);
+    push_carousel(&mut out, carousel, false);
     out
 }
 
@@ -56,6 +57,7 @@ fn push_carousel_body(
     grid_cells: i32,
     cover: Option<&Blob>,
     disk: &HashMap<FrameId, PhotoDisk>,
+    include_shared_files: bool,
 ) {
     out.push_str("name ");
     push_quoted(out, name);
@@ -66,10 +68,10 @@ fn push_carousel_body(
     if let Some(cover) = cover {
         let _ = writeln!(out, "cover {}", cover.ext);
     }
-    push_frames(out, layout, Some(disk));
+    push_frames(out, layout, Some(disk), include_shared_files);
 }
 
-fn push_carousel(out: &mut String, carousel: &Carousel) {
+fn push_carousel(out: &mut String, carousel: &Carousel, include_shared_files: bool) {
     let _ = writeln!(out, "carousel {}", carousel.id);
     push_carousel_body(
         out,
@@ -78,12 +80,17 @@ fn push_carousel(out: &mut String, carousel: &Carousel) {
         carousel.grid_cells,
         carousel.cover.as_ref(),
         &carousel.disk,
+        include_shared_files,
     );
     for item in &carousel.library_photos {
-        let _ = write!(out, "tray {} {} ", item.id, item.blob.ext);
-        push_quoted(out, &item.blob.name);
+        let _ = write!(
+            out,
+            "tray {} {} {} {} ",
+            item.id, item.ext, item.width, item.height
+        );
+        push_quoted(out, &item.name);
         out.push('\n');
-        if let Some(source) = item.blob.source.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(source) = item.source.as_deref().filter(|s| !s.is_empty()) {
             out.push_str("tray_source ");
             push_quoted(out, source);
             out.push('\n');
@@ -98,11 +105,17 @@ fn push_carousel(out: &mut String, carousel: &Carousel) {
             snapshot.grid_cells,
             snapshot.cover.as_ref(),
             &snapshot.disk,
+            include_shared_files,
         );
     }
 }
 
-fn push_frames(out: &mut String, layout: &Layout, disk: Option<&HashMap<FrameId, PhotoDisk>>) {
+fn push_frames(
+    out: &mut String,
+    layout: &Layout,
+    disk: Option<&HashMap<FrameId, PhotoDisk>>,
+    include_shared_files: bool,
+) {
     for frame in &layout.frames {
         let _ = writeln!(
             out,
@@ -151,6 +164,13 @@ fn push_frames(out: &mut String, layout: &Layout, disk: Option<&HashMap<FrameId,
         if let Some(source) = meta.source.as_deref().filter(|source| !source.is_empty()) {
             out.push_str("source ");
             push_quoted(out, source);
+            out.push('\n');
+        }
+        if include_shared_files
+            && let Some(file) = meta.file.as_deref().filter(|file| !file.is_empty())
+        {
+            out.push_str("photo_file ");
+            push_quoted(out, file);
             out.push('\n');
         }
     }
@@ -211,7 +231,12 @@ impl ParserState {
             }
             "squares" => self.set_squares(rest, place),
             "photo" => self.set_photo(rest, place),
-            "source" => self.set_source(rest, place),
+            "source" => {
+                let source = parse_quoted(rest, place)?;
+                self.last_carousel_photo(place, "source")?.source = Some(source);
+                Ok(())
+            }
+            "photo_file" => self.set_photo_file(rest, place),
             "tray" => self.add_tray(rest, place),
             "tray_source" => self.set_tray_source(rest, place),
             _ => Err(format!("line {place}: unknown {word}")),
@@ -331,27 +356,54 @@ impl ParserState {
         Ok(())
     }
 
-    fn set_source(&mut self, rest: &str, place: usize) -> Result<(), String> {
-        let source = parse_quoted(rest, place)?;
-        let Some(photo) = self.last_carousel_frame(place, "source")?.photo.as_mut() else {
-            return Err(format!("line {place}: source without a photo"));
-        };
-        photo.source = Some(source);
+    fn last_carousel_photo(
+        &mut self,
+        place: usize,
+        label: &str,
+    ) -> Result<&mut PhotoBuild, String> {
+        self.last_carousel_frame(place, label)?
+            .photo
+            .as_mut()
+            .ok_or_else(|| format!("line {place}: {label} without a photo"))
+    }
+
+    fn set_photo_file(&mut self, rest: &str, place: usize) -> Result<(), String> {
+        let file = parse_quoted(rest, place)?;
+        let photo = self.last_carousel_photo(place, "photo_file")?;
+        if !file.is_empty() {
+            photo.file = Some(file);
+        }
         Ok(())
     }
 
     fn add_tray(&mut self, rest: &str, place: usize) -> Result<(), String> {
         let (id_token, rest) = split_word(rest);
         let id = parse_u64(id_token, place)?;
-        let (ext_token, name_rest) = split_word(rest);
+        let (ext_token, after_ext) = split_word(rest);
         if ext_token.is_empty() {
             return Err(format!("line {place}: tray missing extension"));
         }
+        let after_ext = after_ext.trim();
+        let (width, height, name_rest) = if after_ext.starts_with('"') {
+            (0, 0, after_ext)
+        } else {
+            let (width_token, rest) = split_word(after_ext);
+            let (height_token, name_rest) = split_word(rest);
+            let width = parse_u64(width_token, place)?;
+            let height = parse_u64(height_token, place)?;
+            (
+                u32::try_from(width).map_err(|_error| format!("line {place}: tray width"))?,
+                u32::try_from(height).map_err(|_error| format!("line {place}: tray height"))?,
+                name_rest,
+            )
+        };
         let name = parse_quoted(name_rest, place)?;
         let carousel = require_item(&mut self.carousel, place, "carousel")?;
         carousel.tray.push(TrayBuild {
             id,
             ext: ext_token.to_string(),
+            width,
+            height,
             name,
             source: None,
         });
@@ -377,8 +429,6 @@ impl ParserState {
             self.covers.push(CoverJob::Template { index, path, name });
         }
         if let Some(build) = self.carousel.take() {
-            let carousel_id = build.header.id;
-            let tray = build.tray.clone();
             let finished = build.finish(root)?;
             let index = self.library.carousels.len();
             self.library.carousels.push(finished.carousel);
@@ -390,17 +440,6 @@ impl ParserState {
                     carousel: index,
                     snapshot,
                     path,
-                });
-            }
-            for item in tray {
-                self.covers.push(CoverJob::Tray {
-                    carousel: index,
-                    photo_id: item.id,
-                    name: item.name,
-                    source: item.source,
-                    path: root
-                        .join("images")
-                        .join(DiskScope::carousel(carousel_id).library_file(item.id, &item.ext)),
                 });
             }
         }
@@ -452,13 +491,6 @@ enum CoverJob {
         snapshot: usize,
         path: PathBuf,
     },
-    Tray {
-        carousel: usize,
-        photo_id: u64,
-        name: String,
-        source: Option<String>,
-        path: PathBuf,
-    },
 }
 
 #[derive(Clone, Copy)]
@@ -466,7 +498,6 @@ enum CoverKind {
     Template(usize),
     Carousel(usize),
     Snapshot { carousel: usize, snapshot: usize },
-    Tray { carousel: usize, photo_id: u64 },
 }
 
 fn load_cover_job(job: CoverJob) -> Result<(CoverKind, Blob), String> {
@@ -485,18 +516,6 @@ fn load_cover_job(job: CoverJob) -> Result<(CoverKind, Blob), String> {
             CoverKind::Snapshot { carousel, snapshot },
             load_blob(&path)?,
         )),
-        CoverJob::Tray {
-            carousel,
-            photo_id,
-            name,
-            source,
-            path,
-        } => {
-            let mut blob = load_blob(&path)?;
-            blob.name = name;
-            blob.source = source;
-            Ok((CoverKind::Tray { carousel, photo_id }, blob))
-        }
     }
 }
 
@@ -507,11 +526,6 @@ fn apply_cover(library: &mut Library, kind: CoverKind, blob: Blob) {
         CoverKind::Snapshot { carousel, snapshot } => {
             library.carousels[carousel].snapshots[snapshot].cover = Some(blob);
         }
-        CoverKind::Tray { carousel, photo_id } => {
-            library.carousels[carousel]
-                .library_photos
-                .push(super::LibraryPhoto { id: photo_id, blob });
-        }
     }
 }
 
@@ -521,14 +535,49 @@ fn fill_covers(library: &mut Library, jobs: Vec<CoverJob>) -> Result<(), String>
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let handles: Vec<_> = jobs
-            .into_iter()
-            .map(|job| std::thread::spawn(move || load_cover_job(job)))
-            .collect();
-        for handle in handles {
-            let (kind, blob) = handle
-                .join()
-                .map_err(|_join| "Cover decode stopped".to_string())??;
+        use std::sync::Mutex;
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |count| count.get().clamp(1, 3))
+            .min(jobs.len());
+        if workers <= 1 {
+            for job in jobs {
+                let (kind, blob) = load_cover_job(job)?;
+                apply_cover(library, kind, blob);
+            }
+            return Ok(());
+        }
+        let queue = Mutex::new(jobs.into_iter());
+        let results: Result<Vec<(CoverKind, Blob)>, String> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let queue = &queue;
+                handles.push(
+                    scope.spawn(move || -> Result<Vec<(CoverKind, Blob)>, String> {
+                        let mut loaded = Vec::new();
+                        loop {
+                            let next = queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .next();
+                            let Some(job) = next else {
+                                break;
+                            };
+                            loaded.push(load_cover_job(job)?);
+                        }
+                        Ok(loaded)
+                    }),
+                );
+            }
+            let mut all = Vec::new();
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_join| "Cover decode stopped".to_string())??;
+                all.extend(part);
+            }
+            Ok(all)
+        });
+        for (kind, blob) in results? {
             apply_cover(library, kind, blob);
         }
         Ok(())
@@ -577,6 +626,7 @@ struct PhotoBuild {
     flip_x: bool,
     flip_y: bool,
     source: Option<String>,
+    file: Option<String>,
 }
 
 struct ItemHeader {
@@ -612,10 +662,11 @@ struct TemplateBuild {
     header: ItemHeader,
 }
 
-#[derive(Clone)]
 struct TrayBuild {
     id: u64,
     ext: String,
+    width: u32,
+    height: u32,
     name: String,
     source: Option<String>,
 }
@@ -686,8 +737,19 @@ impl CarouselBuild {
             }
             snapshots.push(snapshot);
         }
-        let next_photo_id = self
+        let library_photos: Vec<LibraryPhoto> = self
             .tray
+            .into_iter()
+            .map(|item| LibraryPhoto {
+                id: item.id,
+                name: item.name,
+                ext: item.ext,
+                width: item.width,
+                height: item.height,
+                source: item.source,
+            })
+            .collect();
+        let next_photo_id = library_photos
             .iter()
             .map(|item| item.id)
             .max()
@@ -703,7 +765,7 @@ impl CarouselBuild {
                 cover: None,
                 grid_cells: clamp_grid_cells(self.grid_cells),
                 snapshots,
-                library_photos: Vec::new(),
+                library_photos,
                 next_photo_id,
             },
             cover_path,
@@ -783,6 +845,7 @@ fn push_meta_frames(
                     PhotoDisk {
                         ext: photo.ext.clone(),
                         source: photo.source.clone(),
+                        file: photo.file.clone(),
                     },
                 );
             }
@@ -823,50 +886,6 @@ fn parse_u64(text: &str, line: usize) -> Result<u64, String> {
         .map_err(|error| format!("line {line}: expected a number: {error}"))
 }
 
-fn parse_f32(text: &str) -> Result<f32, String> {
-    let value = text
-        .parse::<f32>()
-        .map_err(|error| format!("expected a number, got {text}: {error}"))?;
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(format!("invalid number {text}"))
-    }
-}
-
-fn parse_line_f32(token: &str, line: usize) -> Result<f32, String> {
-    parse_f32(token).map_err(|error| format!("line {line}: {error}"))
-}
-
-fn next_f32(
-    parts: &mut std::str::SplitWhitespace<'_>,
-    line: usize,
-    label: &str,
-) -> Result<f32, String> {
-    let token = parts
-        .next()
-        .ok_or_else(|| format!("line {line}: {label}"))?;
-    parse_line_f32(token, line)
-}
-
-fn next_opt_f32(
-    parts: &mut std::str::SplitWhitespace<'_>,
-    line: usize,
-    default: f32,
-) -> Result<f32, String> {
-    match parts.next() {
-        Some(token) => parse_line_f32(token, line),
-        None => Ok(default),
-    }
-}
-
-fn next_opt_flag(parts: &mut std::str::SplitWhitespace<'_>, line: usize) -> Result<bool, String> {
-    match parts.next() {
-        Some(token) => parse_flag(token, line),
-        None => Ok(false),
-    }
-}
-
 fn parse_ratio(text: &str, line: usize) -> Result<AspectRatio, String> {
     let (width, height) = split_word(text);
     let width = parse_u64(width, line)? as u32;
@@ -875,28 +894,6 @@ fn parse_ratio(text: &str, line: usize) -> Result<AspectRatio, String> {
         .into_iter()
         .find(|preset| preset.width == width && preset.height == height)
         .ok_or_else(|| format!("line {line}: unknown canvas aspect"))
-}
-
-fn parse_quoted(text: &str, line: usize) -> Result<String, String> {
-    let text = text.trim();
-    if !text.starts_with('"') {
-        return Err(format!("line {line}: expected a quoted name"));
-    }
-    let mut out = String::new();
-    let mut chars = text[1..].chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                let Some(next) = chars.next() else {
-                    return Err(format!("line {line}: bad escape"));
-                };
-                out.push(next);
-            }
-            '"' => return Ok(out),
-            other => out.push(other),
-        }
-    }
-    Err(format!("line {line}: unterminated name"))
 }
 
 #[expect(
@@ -968,5 +965,6 @@ fn parse_photo(text: &str, line: usize) -> Result<PhotoBuild, String> {
         flip_x,
         flip_y,
         source: None,
+        file: None,
     })
 }

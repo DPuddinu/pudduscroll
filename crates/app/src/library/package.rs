@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write as IoWrite};
 use std::path::Path;
-use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -10,8 +9,8 @@ use pudduscroll_core::{FrameId, Layout};
 
 use super::codec::{package_text, parse_library, split_word};
 use super::{
-    Blob, Carousel, DiskScope, MAX_LINK_BYTES, PhotoDisk, blob_from_bytes, library_directory,
-    load_blob, placeholder_blob,
+    Blob, BlobBytes, Carousel, DiskScope, MAX_LINK_BYTES, PhotoDisk, blob_from_bytes,
+    library_directory, load_blob, load_blob_in_memory, placeholder_blob,
 };
 
 const MAX_PASTE_BYTES: usize = 128 * 1024 * 1024;
@@ -63,6 +62,22 @@ fn write_zip_file(
     writer.write_all(bytes).map_err(|error| error.to_string())
 }
 
+fn write_blob_zip(
+    writer: &mut zip::ZipWriter<Cursor<Vec<u8>>>,
+    options: zip::write::SimpleFileOptions,
+    path: &str,
+    blob: &Blob,
+) -> Result<(), String> {
+    match &blob.bytes {
+        BlobBytes::InMemory(bytes) => write_zip_file(writer, options, path, bytes.as_ref()),
+        BlobBytes::OnDisk(source) => {
+            let bytes = crate::disk::read(source)
+                .map_err(|error| format!("Could not share the carousel: {error}"))?;
+            write_zip_file(writer, options, path, &bytes)
+        }
+    }
+}
+
 fn write_scope_package_images(
     writer: &mut zip::ZipWriter<Cursor<Vec<u8>>>,
     options: zip::write::SimpleFileOptions,
@@ -73,26 +88,20 @@ fn write_scope_package_images(
     cover: Option<&Blob>,
 ) -> Result<(), String> {
     for (frame_id, meta) in disk {
-        let name = scope.photo_file(*frame_id, &meta.ext);
-        let bytes = if let Some(blob) = photos.get(frame_id) {
-            Arc::clone(&blob.bytes)
+        let zip_name = scope.photo_file(*frame_id, &meta.ext);
+        let path = format!("images/{zip_name}");
+        if let Some(blob) = photos.get(frame_id) {
+            write_blob_zip(writer, options, &path, blob)?;
         } else {
-            let path = images.join(&name);
-            Arc::from(
-                crate::disk::read(&path)
-                    .map_err(|error| format!("Could not share the carousel: {error}"))?,
-            )
-        };
-        write_zip_file(writer, options, &format!("images/{name}"), bytes.as_ref())?;
+            let disk_name = meta.file_name(scope, *frame_id);
+            let bytes = crate::disk::read(images.join(&disk_name))
+                .map_err(|error| format!("Could not share the carousel: {error}"))?;
+            write_zip_file(writer, options, &path, &bytes)?;
+        }
     }
     if let Some(cover) = cover {
         let name = scope.cover_file(&cover.ext);
-        write_zip_file(
-            writer,
-            options,
-            &format!("images/{name}"),
-            cover.bytes.as_ref(),
-        )?;
+        write_blob_zip(writer, options, &format!("images/{name}"), cover)?;
     }
     Ok(())
 }
@@ -160,6 +169,7 @@ pub(crate) fn read_carousel_package(bytes: &[u8]) -> Result<Carousel, String> {
             .next()
             .ok_or_else(|| "A share file holds one carousel".to_string())?;
         load_carousel_photos(&mut carousel, &root)?;
+        detach_carousel_from_disk(&mut carousel)?;
         let expected = photo_names(&carousel);
         let stored = package
             .images
@@ -459,10 +469,28 @@ fn load_scope_photos(
         let path = root
             .join("images")
             .join(scope.photo_file(frame_id, &meta.ext));
-        let mut blob = load_blob(&path)?;
+        let mut blob = load_blob_in_memory(&path)?;
         blob.name = name;
         blob.source.clone_from(&meta.source);
         photos.insert(frame_id, blob);
+    }
+    Ok(())
+}
+
+fn detach_carousel_from_disk(carousel: &mut Carousel) -> Result<(), String> {
+    if let Some(cover) = &mut carousel.cover {
+        cover.detach_from_disk()?;
+    }
+    for blob in carousel.photos.values_mut() {
+        blob.detach_from_disk()?;
+    }
+    for snapshot in &mut carousel.snapshots {
+        if let Some(cover) = &mut snapshot.cover {
+            cover.detach_from_disk()?;
+        }
+        for blob in snapshot.photos.values_mut() {
+            blob.detach_from_disk()?;
+        }
     }
     Ok(())
 }
@@ -496,7 +524,7 @@ pub(crate) fn load_frame_photo(
 ) -> Result<Blob, String> {
     let path = library_directory()
         .join("images")
-        .join(DiskScope::carousel(carousel_id).photo_file(frame_id, &meta.ext));
+        .join(meta.file_name(DiskScope::carousel(carousel_id), frame_id));
     let mut blob = load_blob(&path)?;
     blob.name = name.to_string();
     blob.source.clone_from(&meta.source);

@@ -8,9 +8,9 @@ use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use pudduscroll_core::existing_export_files;
 use pudduscroll_core::{
-    EncodedCanvas, ExportError, ExportFormat, ExportSettings, FrameId, FrameImages, Layout,
-    canvas_file_name, decode_frame_images, export_layout_canvases_with, layout_export_width,
-    write_canvases,
+    EncodedCanvas, ExportError, ExportFormat, ExportSettings, FrameId, FrameImages,
+    canvas_file_name, export_layout_canvases_streaming, frame_intersects_canvas,
+    layout_export_width, write_canvases,
 };
 use web_time::Instant;
 
@@ -18,8 +18,9 @@ use crate::host::PickedFile;
 #[cfg(target_arch = "wasm32")]
 use crate::library::pasted_image;
 use crate::library::{
-    Carousel, carousel_package, clipboard_has_image, clipboard_image, clipboard_image_stamp,
-    direct_image_url, linked_image, read_carousel_package,
+    BlobBytes, Carousel, ImageSource, carousel_package, clipboard_has_image, clipboard_image,
+    clipboard_image_stamp, decode_display_proxy, direct_image_url, linked_image,
+    read_carousel_package,
 };
 
 use super::draw::carousel_preview_image;
@@ -43,9 +44,20 @@ impl PudduScrollApp {
         self.schedule_estimate();
     }
 
-    pub(super) fn proxy_map(&self) -> FrameImages {
+    pub(super) fn close_export_modal(&mut self) {
+        self.export_open = false;
+        self.estimate_canvases = None;
+        self.estimate_rx = None;
+        self.estimate_after = None;
+        self.estimate_label.clear();
+        self.preview_texture = None;
+        self.preview_key = None;
+        self.preview_job = None;
+    }
+
+    pub(super) fn preview_sources(&self, canvas: usize) -> HashMap<FrameId, PreviewSource> {
         let Route::Carousel(id) = self.route else {
-            return FrameImages::new();
+            return HashMap::new();
         };
         let Some(carousel) = self
             .library
@@ -53,16 +65,29 @@ impl PudduScrollApp {
             .iter()
             .find(|carousel| carousel.id == id)
         else {
-            return FrameImages::new();
+            return HashMap::new();
         };
+        let ratio = carousel.layout.ratio.value();
         carousel
-            .photos
+            .layout
+            .frames
             .iter()
-            .map(|(frame_id, blob)| (*frame_id, blob.screen()))
+            .filter(|frame| frame_intersects_canvas(frame, canvas, ratio))
+            .filter_map(|frame| {
+                let blob = carousel.photos.get(&frame.id)?;
+                let source = match blob.proxy() {
+                    Some(proxy) => PreviewSource::Ready(proxy),
+                    None => PreviewSource::Decode {
+                        source: blob.image_source(),
+                        fallback: blob.thumb(),
+                    },
+                };
+                Some((frame.id, source))
+            })
             .collect()
     }
 
-    fn original_bytes(&self) -> HashMap<FrameId, Arc<[u8]>> {
+    fn original_sources(&self) -> HashMap<FrameId, SourceBytes> {
         let Route::Carousel(id) = self.route else {
             return HashMap::new();
         };
@@ -77,7 +102,13 @@ impl PudduScrollApp {
         carousel
             .photos
             .iter()
-            .map(|(frame_id, blob)| (*frame_id, Arc::clone(&blob.bytes)))
+            .map(|(frame_id, blob)| {
+                let source = match &blob.bytes {
+                    BlobBytes::InMemory(bytes) => SourceBytes::Memory(Arc::clone(bytes)),
+                    BlobBytes::OnDisk(path) => SourceBytes::Disk(path.clone()),
+                };
+                (*frame_id, source)
+            })
             .collect()
     }
 
@@ -88,36 +119,33 @@ impl PudduScrollApp {
         let Some(layout) = self.layout().cloned() else {
             return;
         };
-        let encoded = self.original_bytes();
+        let encoded = self.original_sources();
         let quality = self.settings.quality;
         let format = self.settings.format;
         let geometry = self.geometry_revision;
         let (tx, rx) = mpsc::channel();
         let progress = tx.clone();
         crate::host::spawn(move || {
-            let result = decode_frame_images(&encoded, &|done, total| {
-                let _ = progress.send(EstimateUpdate::Decoding { done, total });
-            })
-            .and_then(|images| {
-                let slides = progress.clone();
-                let _ = slides.send(EstimateUpdate::Slide {
-                    done: 0,
-                    total: layout.canvas_count,
-                });
-                export_layout_canvases_with(
-                    &layout,
-                    &images,
-                    ExportSettings {
-                        width: layout_export_width(&layout),
-                        quality,
-                        format,
-                    },
-                    &|done, total| {
-                        let _ = slides.send(EstimateUpdate::Slide { done, total });
-                    },
-                )
-                .map(Arc::from)
-            })
+            let _ = progress.send(EstimateUpdate::Slide {
+                done: 0,
+                total: layout.canvas_count,
+            });
+            let result = export_layout_canvases_streaming(
+                &layout,
+                ExportSettings {
+                    width: layout_export_width(&layout),
+                    quality,
+                    format,
+                },
+                |frame_id| match encoded.get(&frame_id) {
+                    Some(source) => source.load().map(Some).map_err(ExportError::Encode),
+                    None => Ok(None),
+                },
+                &|done, total| {
+                    let _ = progress.send(EstimateUpdate::Slide { done, total });
+                },
+            )
+            .map(Arc::from)
             .map_err(|error| error.to_string());
             let _ = tx.send(EstimateUpdate::Ready(EstimateMsg {
                 geometry,
@@ -411,7 +439,7 @@ impl PudduScrollApp {
         let images: FrameImages = carousel
             .photos
             .iter()
-            .map(|(frame_id, blob)| (*frame_id, blob.screen()))
+            .map(|(frame_id, blob)| (*frame_id, blob.thumb()))
             .collect();
         let image = carousel_preview_image(&layout, &images);
         let Ok(cover) = crate::library::blob_from_cover_image(&image) else {
@@ -536,7 +564,7 @@ impl PudduScrollApp {
         self.export_rx = Some(rx);
         let estimated = self
             .estimate_canvases
-            .clone()
+            .take()
             .filter(|_| self.estimate_for == Some((self.geometry_revision, quality, format)));
         if let Some(canvases) = estimated {
             crate::host::spawn(move || {
@@ -545,22 +573,30 @@ impl PudduScrollApp {
             });
             return;
         }
-        let encoded = self.original_bytes();
+        let encoded = self.original_sources();
         let progress = tx.clone();
         crate::host::spawn(move || {
             let outcome = (|| {
-                let images = decode_frame_images(&encoded, &|done, total| {
-                    let _ = progress.send(ExportUpdate::Decoding { done, total });
-                })
-                .map_err(|error| error.to_string())?;
-                let slides = progress.clone();
-                let _ = slides.send(ExportUpdate::Exporting {
+                let _ = progress.send(ExportUpdate::Exporting {
                     done: 0,
                     total: layout.canvas_count,
                 });
-                let encoded = export_folder(&layout, &images, quality, format, &|done, total| {
-                    let _ = slides.send(ExportUpdate::Exporting { done, total });
-                })?;
+                let encoded = export_layout_canvases_streaming(
+                    &layout,
+                    ExportSettings {
+                        width: layout_export_width(&layout),
+                        quality,
+                        format,
+                    },
+                    |frame_id| match encoded.get(&frame_id) {
+                        Some(source) => source.load().map(Some).map_err(ExportError::Encode),
+                        None => Ok(None),
+                    },
+                    &|done, total| {
+                        let _ = progress.send(ExportUpdate::Exporting { done, total });
+                    },
+                )
+                .map_err(|error| error.to_string())?;
                 let _ = progress.send(ExportUpdate::Saving);
                 finish(&encoded, format)
             })();
@@ -569,24 +605,43 @@ impl PudduScrollApp {
     }
 }
 
-fn export_folder(
-    layout: &Layout,
-    images: &FrameImages,
-    quality: u8,
-    format: ExportFormat,
-    on_slide: &(impl Fn(usize, usize) + Sync),
-) -> Result<Vec<EncodedCanvas>, String> {
-    export_layout_canvases_with(
-        layout,
-        images,
-        ExportSettings {
-            width: layout_export_width(layout),
-            quality,
-            format,
-        },
-        on_slide,
-    )
-    .map_err(|error| error.to_string())
+pub(super) enum PreviewSource {
+    Ready(Arc<image::RgbaImage>),
+    Decode {
+        source: ImageSource,
+        fallback: Arc<image::RgbaImage>,
+    },
+}
+
+pub(super) fn resolve_preview_images(sources: HashMap<FrameId, PreviewSource>) -> FrameImages {
+    sources
+        .into_iter()
+        .map(|(frame_id, source)| {
+            let image = match source {
+                PreviewSource::Ready(proxy) => proxy,
+                PreviewSource::Decode { source, fallback } => {
+                    decode_display_proxy(&source).unwrap_or(fallback)
+                }
+            };
+            (frame_id, image)
+        })
+        .collect()
+}
+
+enum SourceBytes {
+    Memory(Arc<[u8]>),
+    Disk(PathBuf),
+}
+
+impl SourceBytes {
+    fn load(&self) -> Result<Arc<[u8]>, String> {
+        match self {
+            SourceBytes::Memory(bytes) => Ok(Arc::clone(bytes)),
+            SourceBytes::Disk(path) => crate::disk::read(path)
+                .map(Arc::from)
+                .map_err(|error| format!("Could not read {}: {error}", path.display())),
+        }
+    }
 }
 
 fn save_folder(

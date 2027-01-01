@@ -275,6 +275,8 @@ impl PudduScrollApp {
     pub(super) fn note_geometry(&mut self) {
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.library.visuals = self.library.visuals.wrapping_add(1);
+        self.estimate_canvases = None;
+        self.estimate_for = None;
         if self.export_open {
             self.schedule_estimate();
         }
@@ -348,19 +350,29 @@ impl PudduScrollApp {
 
     fn capture_edit(&self) -> Option<Edit> {
         let layout = self.layout()?.clone();
-        let photos = match self.route {
+        let (photos, disk) = match self.route {
             Route::Carousel(id) => self
                 .library
                 .carousels
                 .iter()
                 .find(|carousel| carousel.id == id)
-                .map(|carousel| carousel.photos.clone())
+                .map(|carousel| {
+                    let photos = carousel
+                        .photos
+                        .iter()
+                        .map(|(frame_id, blob)| {
+                            (*frame_id, super::history::HistoryPhoto::from_blob(blob))
+                        })
+                        .collect();
+                    (photos, carousel.disk.clone())
+                })
                 .unwrap_or_default(),
-            Route::Home | Route::Template(_) => HashMap::new(),
+            Route::Home | Route::Template(_) => (HashMap::new(), HashMap::new()),
         };
         Some(Edit {
             layout,
             photos,
+            disk,
             grid_cells: self.grid_cells(),
         })
     }
@@ -386,7 +398,12 @@ impl PudduScrollApp {
                     .find(|carousel| carousel.id == id)
                 {
                     carousel.layout = edit.layout;
-                    carousel.photos = edit.photos;
+                    carousel.photos = edit
+                        .photos
+                        .into_iter()
+                        .map(|(frame_id, photo)| (frame_id, photo.into_blob()))
+                        .collect();
+                    carousel.disk = edit.disk;
                 }
             }
             Route::Home => return,
@@ -398,6 +415,39 @@ impl PudduScrollApp {
             self.reload_assets(ctx);
         }
         self.note_geometry();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn release_history_saved_bytes(&mut self) {
+        let Route::Carousel(id) = self.route else {
+            return;
+        };
+        let Some(carousel) = self
+            .library
+            .carousels
+            .iter()
+            .find(|carousel| carousel.id == id)
+        else {
+            return;
+        };
+        let on_disk: HashMap<u64, std::path::PathBuf> = carousel
+            .photos
+            .values()
+            .filter_map(|blob| match &blob.bytes {
+                crate::library::BlobBytes::OnDisk(path) => Some((blob.uid, path.clone())),
+                crate::library::BlobBytes::InMemory(_) => None,
+            })
+            .collect();
+        if on_disk.is_empty() {
+            return;
+        }
+        for edit in self.history.iter_mut().chain(self.drag_origin.iter_mut()) {
+            for photo in edit.photos.values_mut() {
+                if let Some(path) = on_disk.get(&photo.0.uid) {
+                    photo.0.bytes = crate::library::BlobBytes::OnDisk(path.clone());
+                }
+            }
+        }
     }
 
     fn reset_transient_selection(&mut self) {
@@ -416,7 +466,7 @@ impl PudduScrollApp {
         self.crop_press = None;
     }
 
-    fn current_photo_stamp(&self) -> Vec<(u64, usize)> {
+    fn current_photo_stamp(&self) -> Vec<(u64, u64)> {
         let Route::Carousel(id) = self.route else {
             return Vec::new();
         };
@@ -677,7 +727,7 @@ impl PudduScrollApp {
         self.history.clear();
         self.dismiss_undo_toasts();
         self.drag_origin = None;
-        self.export_open = false;
+        self.close_export_modal();
         self.cancel_overwrite();
         self.create_open = false;
         self.snapshot_open = false;
@@ -694,7 +744,7 @@ impl PudduScrollApp {
     }
 
     pub(super) fn open_snapshot_modal(&mut self) {
-        self.snapshot_name = default_snapshot_name();
+        self.snapshot_name = super::history::default_snapshot_name();
         self.snapshot_open = true;
     }
 
@@ -771,12 +821,13 @@ impl PudduScrollApp {
         self.edit_frame = false;
         self.free_rotate = false;
         self.frame_rotate = false;
-        self.export_open = false;
+        self.close_export_modal();
         self.cancel_overwrite();
         self.confirm = None;
         self.link_open = false;
         self.assets.clear();
         self.loading.clear();
+        self.library_textures.clear();
         self.library_thumb_pending.clear();
         self.preview_job = None;
         self.pending_uploads.retain(|pending| {
@@ -857,7 +908,8 @@ fn start_saver(rx: mpsc::Receiver<SaveRequest>, photo_tx: Sender<IncomingPhoto>)
 fn deliver_save(request: SaveRequest, photo_tx: &Sender<IncomingPhoto>) {
     let generation = request.snapshot.generation;
     let had_images = request.snapshot.images.is_some();
-    let result = write_snapshot(&library_directory(), &request.snapshot);
+    let root = library_directory();
+    let result = write_snapshot(&root, &request.snapshot);
     if had_images {
         let _ = photo_tx.send(IncomingPhoto::Saved {
             generation,
@@ -867,33 +919,6 @@ fn deliver_save(request: SaveRequest, photo_tx: &Sender<IncomingPhoto>) {
     if let Some(ack) = request.ack {
         let _ = ack.send(result);
     }
-}
-
-fn default_snapshot_name() -> String {
-    let secs = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let days = (secs / 86_400) as i32;
-    let tod = secs % 86_400;
-    let hh = tod / 3_600;
-    let mm = (tod % 3_600) / 60;
-    let ss = tod % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{day:02}/{month:02}/{year} {hh:02}:{mm:02}:{ss:02}")
-}
-
-fn civil_from_days(days: i32) -> (i32, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i32 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
 }
 
 #[cfg(target_arch = "wasm32")]

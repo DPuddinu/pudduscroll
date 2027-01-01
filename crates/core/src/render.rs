@@ -17,7 +17,7 @@ use crate::{
 pub type ImageMap = HashMap<PhotoId, Arc<RgbaImage>>;
 pub type FrameImages = HashMap<FrameId, Arc<RgbaImage>>;
 
-pub const PROXY_LONG_EDGE: u32 = 2048;
+pub const PROXY_LONG_EDGE: u32 = 1280;
 
 #[must_use]
 pub fn shrink_long_edge(image: RgbaImage, max_edge: u32) -> RgbaImage {
@@ -152,6 +152,19 @@ pub fn clip_frame_to_canvas(frame: &Frame, canvas: usize, ratio: f32) -> Option<
             (v1 - v0) * crop.h * image_h,
         ],
     })
+}
+
+#[must_use]
+pub fn frame_intersects_canvas(frame: &Frame, canvas: usize, ratio: f32) -> bool {
+    let left_edge = canvas as f32;
+    let right_edge = (canvas + 1) as f32;
+    if frame.rotation.abs() <= 1.0e-4 {
+        frame.x < right_edge && frame.x + frame.w > left_edge
+    } else {
+        let cx = frame.x + frame.w * 0.5;
+        let rx = 0.5 * frame.w.hypot(frame.h / ratio.max(1.0e-4));
+        cx - rx < right_edge && cx + rx > left_edge
+    }
 }
 
 #[must_use]

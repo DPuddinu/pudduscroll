@@ -1,16 +1,18 @@
 mod codec;
 mod codec_text;
 mod package;
+mod storage;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 
 use image::RgbaImage;
-use pudduscroll_core::{AspectRatio, CANVAS_GRID, FrameId, Layout, raster_from_bytes};
+use pudduscroll_core::{AspectRatio, CANVAS_GRID, FrameId, Layout};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use package::download_image;
@@ -21,6 +23,14 @@ pub(crate) use package::{
     clipboard_image, clipboard_image_stamp, direct_image_url, linked_image, load_frame_photo,
     read_carousel_package,
 };
+pub(crate) use storage::{
+    blob_from_bytes, decode_display_proxy, import_staging_path, load_blob_in_memory,
+    load_library_blob, load_library_photo, make_library_thumbnail,
+};
+use storage::{
+    copy_scope_files, image_files, placeholder_blob, referenced_image_names, template_cover_file,
+};
+pub use storage::{library_directory, load_blob, write_snapshot};
 
 pub(crate) const MIN_GRID_CELLS: i32 = 2;
 pub(crate) const MAX_GRID_CELLS: i32 = 16;
@@ -90,34 +100,108 @@ impl DiskScope {
 #[derive(Clone)]
 pub struct LibraryPhoto {
     pub id: u64,
-    pub blob: Blob,
+    pub name: String,
+    pub ext: String,
+    pub width: u32,
+    pub height: u32,
+    pub source: Option<String>,
 }
+
+pub struct NewLibraryPhoto {
+    pub name: String,
+    pub ext: String,
+    pub width: u32,
+    pub height: u32,
+    pub source: Option<String>,
+}
+
+static NEXT_BLOB_UID: AtomicU64 = AtomicU64::new(1);
+
+fn next_blob_uid() -> u64 {
+    NEXT_BLOB_UID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+pub enum BlobBytes {
+    InMemory(Arc<[u8]>),
+    OnDisk(PathBuf),
+}
+
+const COVER_THUMB_EDGE: u32 = 256;
 
 #[derive(Clone)]
 pub struct Blob {
     pub name: String,
     pub ext: String,
-    pub bytes: Arc<[u8]>,
+    pub bytes: BlobBytes,
     pub width: u32,
     pub height: u32,
-    pub proxy: Arc<RgbaImage>,
-    profile: Option<Arc<[u8]>>,
-    screen_cache: Arc<Mutex<Option<Arc<RgbaImage>>>>,
+    proxy: Option<Arc<RgbaImage>>,
+    thumb: Arc<RgbaImage>,
     pub source: Option<String>,
+    pub(crate) uid: u64,
 }
 
 impl Blob {
-    pub(crate) fn screen(&self) -> Arc<RgbaImage> {
-        let mut slot = self
-            .screen_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(image) = slot.as_ref() {
-            return Arc::clone(image);
+    pub(crate) fn read_bytes(&self) -> Result<Arc<[u8]>, String> {
+        match &self.bytes {
+            BlobBytes::InMemory(bytes) => Ok(Arc::clone(bytes)),
+            BlobBytes::OnDisk(path) => crate::disk::read(path)
+                .map(Arc::from)
+                .map_err(|error| format!("Could not read {}: {error}", path.display())),
         }
-        let image = crate::color::for_display(&self.proxy, self.profile.as_deref());
-        *slot = Some(Arc::clone(&image));
-        image
+    }
+
+    pub(crate) fn image_source(&self) -> ImageSource {
+        match &self.bytes {
+            BlobBytes::InMemory(bytes) => ImageSource::Memory(Arc::clone(bytes)),
+            BlobBytes::OnDisk(path) => ImageSource::Disk(path.clone()),
+        }
+    }
+
+    fn set_on_disk(&mut self, path: PathBuf) {
+        self.bytes = BlobBytes::OnDisk(path);
+    }
+
+    pub(crate) fn detach_from_disk(&mut self) -> Result<(), String> {
+        if let BlobBytes::OnDisk(path) = &self.bytes {
+            let bytes = crate::disk::read(path)
+                .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+            self.bytes = BlobBytes::InMemory(Arc::from(bytes));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn screen(&self) -> Arc<RgbaImage> {
+        self.proxy
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.thumb), Arc::clone)
+    }
+
+    pub(crate) fn proxy(&self) -> Option<Arc<RgbaImage>> {
+        self.proxy.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn thumb(&self) -> Arc<RgbaImage> {
+        Arc::clone(&self.thumb)
+    }
+
+    pub(crate) fn release_proxy(&mut self) {
+        self.proxy = None;
+    }
+
+    pub(crate) fn without_proxy(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            ext: self.ext.clone(),
+            bytes: self.bytes.clone(),
+            width: self.width,
+            height: self.height,
+            proxy: None,
+            thumb: Arc::clone(&self.thumb),
+            source: self.source.clone(),
+            uid: self.uid,
+        }
     }
 }
 
@@ -132,6 +216,15 @@ pub struct Template {
 pub struct PhotoDisk {
     pub ext: String,
     pub source: Option<String>,
+    pub file: Option<String>,
+}
+
+impl PhotoDisk {
+    pub(super) fn file_name(&self, scope: DiskScope, frame_id: FrameId) -> String {
+        self.file
+            .clone()
+            .unwrap_or_else(|| scope.photo_file(frame_id, &self.ext))
+    }
 }
 
 #[derive(Clone)]
@@ -168,10 +261,22 @@ pub struct Library {
 }
 
 #[derive(Clone, Debug)]
+pub enum ImageSource {
+    Memory(Arc<[u8]>),
+    Disk(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotImage {
+    pub name: String,
+    pub source: ImageSource,
+}
+
+#[derive(Clone, Debug)]
 pub struct LibrarySnapshot {
     pub generation: u64,
     pub text: String,
-    pub images: Option<Vec<(String, Arc<[u8]>)>>,
+    pub images: Option<Vec<SnapshotImage>>,
     pub keep: HashSet<String>,
 }
 
@@ -265,6 +370,10 @@ impl Library {
             &disk,
             cover.as_ref(),
         );
+        let mut disk = disk;
+        for meta in disk.values_mut() {
+            meta.file = None;
+        }
         let mut snapshots = Vec::with_capacity(snapshot_seed.len());
         for mut snapshot in snapshot_seed {
             let old_sid = snapshot.id;
@@ -275,6 +384,9 @@ impl Library {
                 &snapshot.disk,
                 snapshot.cover.as_ref(),
             );
+            for meta in snapshot.disk.values_mut() {
+                meta.file = None;
+            }
             snapshot.id = snapshot_id;
             snapshots.push(snapshot);
         }
@@ -342,7 +454,20 @@ impl Library {
             name,
             layout: carousel.layout.clone(),
             photos: carousel.photos.clone(),
-            disk: carousel.disk.clone(),
+            disk: carousel
+                .disk
+                .iter()
+                .map(|(frame_id, meta)| {
+                    (
+                        *frame_id,
+                        PhotoDisk {
+                            ext: meta.ext.clone(),
+                            source: meta.source.clone(),
+                            file: None,
+                        },
+                    )
+                })
+                .collect(),
             cover: carousel.cover.clone(),
             grid_cells: carousel.grid_cells,
         });
@@ -408,7 +533,9 @@ impl Library {
         let carousel = self.carousels.remove(index);
         self.carousels.push(carousel);
     }
+}
 
+impl Library {
     pub fn create_carousel(&mut self) -> u64 {
         let name = fresh_carousel_name(&self.carousels);
         let id = self.alloc();
@@ -455,18 +582,41 @@ impl Library {
         Some(id)
     }
 
-    pub fn add_library_photo(&mut self, carousel_id: u64, blob: Blob) -> Option<u64> {
-        let carousel = self
-            .carousels
-            .iter_mut()
-            .find(|carousel| carousel.id == carousel_id)?;
-        let photo_id = carousel.next_photo_id.max(1);
-        carousel.next_photo_id = photo_id.saturating_add(1);
-        carousel
-            .library_photos
-            .push(LibraryPhoto { id: photo_id, blob });
+    pub fn add_library_photo(
+        &mut self,
+        carousel_id: u64,
+        photo: NewLibraryPhoto,
+        staged: &Path,
+    ) -> Result<u64, String> {
+        let photo_id = {
+            let Some(carousel) = self
+                .carousels
+                .iter_mut()
+                .find(|carousel| carousel.id == carousel_id)
+            else {
+                return Err("Carousel is not available".to_string());
+            };
+            let photo_id = carousel.next_photo_id.max(1);
+            carousel.next_photo_id = photo_id.saturating_add(1);
+            let images = library_directory().join("images");
+            crate::disk::create_dir_all(&images)
+                .map_err(|error| format!("Could not save the photo: {error}"))?;
+            let destination =
+                images.join(DiskScope::carousel(carousel_id).library_file(photo_id, &photo.ext));
+            crate::disk::rename(staged, &destination)
+                .map_err(|error| format!("Could not save the photo: {error}"))?;
+            carousel.library_photos.push(LibraryPhoto {
+                id: photo_id,
+                name: photo.name,
+                ext: photo.ext,
+                width: photo.width,
+                height: photo.height,
+                source: photo.source,
+            });
+            photo_id
+        };
         self.touch_images();
-        Some(photo_id)
+        Ok(photo_id)
     }
 
     pub fn remove_library_photos(&mut self, carousel_id: u64, ids: &HashSet<u64>) -> bool {
@@ -496,6 +646,20 @@ impl Library {
         else {
             return;
         };
+        let shared_file = match &blob.bytes {
+            BlobBytes::OnDisk(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| {
+                    let scope = DiskScope::carousel(carousel_id);
+                    carousel
+                        .library_photos
+                        .iter()
+                        .any(|item| scope.library_file(item.id, &item.ext) == *name)
+                })
+                .map(str::to_string),
+            BlobBytes::InMemory(_) => None,
+        };
         carousel
             .layout
             .fill_frame(frame_id, &blob.name, blob.width, blob.height);
@@ -504,6 +668,7 @@ impl Library {
             PhotoDisk {
                 ext: blob.ext.clone(),
                 source: blob.source.clone(),
+                file: shared_file,
             },
         );
         carousel.photos.insert(frame_id, blob);
@@ -561,9 +726,49 @@ impl Library {
         }
     }
 
-    pub fn stored_generation(&mut self, generation: u64) {
+    pub fn stored_generation(&mut self, generation: u64, root: &Path) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = root;
         if self.image_generation == generation {
             self.images_dirty = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.release_saved_bytes(root);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_saved_bytes(&mut self, root: &Path) {
+        let images = root.join("images");
+        for template in &mut self.templates {
+            template
+                .cover
+                .set_on_disk(images.join(template_cover_file(template.id, &template.cover.ext)));
+        }
+        for carousel in &mut self.carousels {
+            let scope = DiskScope::carousel(carousel.id);
+            if let Some(cover) = &mut carousel.cover {
+                cover.set_on_disk(images.join(scope.cover_file(&cover.ext)));
+            }
+            for (frame_id, blob) in &mut carousel.photos {
+                let file_name = carousel.disk.get(frame_id).map_or_else(
+                    || scope.photo_file(*frame_id, &blob.ext),
+                    |meta| meta.file_name(scope, *frame_id),
+                );
+                blob.set_on_disk(images.join(file_name));
+            }
+            for snapshot in &mut carousel.snapshots {
+                let scope = DiskScope::snapshot(carousel.id, snapshot.id);
+                if let Some(cover) = &mut snapshot.cover {
+                    cover.set_on_disk(images.join(scope.cover_file(&cover.ext)));
+                }
+                for (frame_id, blob) in &mut snapshot.photos {
+                    let file_name = snapshot.disk.get(frame_id).map_or_else(
+                        || scope.photo_file(*frame_id, &blob.ext),
+                        |meta| meta.file_name(scope, *frame_id),
+                    );
+                    blob.set_on_disk(images.join(file_name));
+                }
+            }
         }
     }
 
@@ -588,302 +793,7 @@ impl Library {
     fn store_to(&mut self, root: &Path) -> Result<(), String> {
         let snapshot = self.snapshot();
         write_snapshot(root, &snapshot)?;
-        self.stored_generation(snapshot.generation);
+        self.stored_generation(snapshot.generation, root);
         Ok(())
-    }
-}
-
-pub fn write_snapshot(root: &Path, snapshot: &LibrarySnapshot) -> Result<(), String> {
-    crate::disk::create_dir_all(root.join("images")).map_err(|error| error.to_string())?;
-    if let Some(images) = &snapshot.images {
-        write_named_images(root, images, &snapshot.keep)?;
-    }
-    let destination = root.join("library.txt");
-    let temporary = root.join("library.txt.tmp");
-    crate::disk::write(&temporary, &snapshot.text).map_err(|error| error.to_string())?;
-    let _ = crate::disk::remove_file(&destination);
-    crate::disk::rename(&temporary, &destination).map_err(|error| error.to_string())?;
-    crate::disk::sync();
-    Ok(())
-}
-
-#[must_use]
-pub fn library_directory() -> PathBuf {
-    #[cfg(target_arch = "wasm32")]
-    {
-        return PathBuf::from("pudduscroll");
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(dir).join("pudduscroll");
-        }
-        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(dir).join("pudduscroll");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            if cfg!(target_os = "macos") {
-                return home
-                    .join("Library")
-                    .join("Application Support")
-                    .join("pudduscroll");
-            }
-            return home.join(".local").join("share").join("pudduscroll");
-        }
-        PathBuf::from("pudduscroll")
-    }
-}
-
-pub fn load_blob(path: &Path) -> Result<Blob, String> {
-    let bytes = crate::disk::read(path)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    decode_blob(path, bytes)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn load_library_blob(path: &Path) -> Result<Blob, String> {
-    let mut blob = load_blob(path)?;
-    blob.source = Some(path.to_string_lossy().to_string());
-    Ok(blob)
-}
-
-pub(crate) fn make_library_thumbnail(blob: &Blob, max_edge: u32) -> RgbaImage {
-    let screen = blob.screen();
-    let (w, h) = (screen.width(), screen.height());
-    let edge = w.max(h);
-    if edge <= max_edge || max_edge == 0 {
-        return (*screen).clone();
-    }
-    let scale = max_edge as f32 / edge as f32;
-    let tw = ((w as f32 * scale).round() as u32).max(1);
-    let th = ((h as f32 * scale).round() as u32).max(1);
-    image::imageops::resize(&*screen, tw, th, image::imageops::FilterType::Triangle)
-}
-
-fn decode_blob(path: &Path, bytes: Vec<u8>) -> Result<Blob, String> {
-    let raster = raster_from_bytes(&bytes)
-        .map_err(|error| format!("Could not decode {}: {error}", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("photo")
-        .to_string();
-    let profile = crate::color::embedded_profile(&bytes).map(Arc::from);
-    Ok(Blob {
-        name,
-        ext: image_ext(path),
-        width: raster.width.max(1),
-        height: raster.height.max(1),
-        bytes: Arc::from(bytes),
-        proxy: Arc::new(raster.proxy),
-        profile,
-        screen_cache: Arc::new(Mutex::new(None)),
-        source: None,
-    })
-}
-
-pub(crate) fn blob_from_bytes(name: &str, bytes: Vec<u8>) -> Result<Blob, String> {
-    let format = image::guess_format(&bytes)
-        .map_err(|_error| "Photo must be a png, jpeg, or webp".to_string())?;
-    let ext = match format {
-        image::ImageFormat::Png => "png",
-        image::ImageFormat::Jpeg => "jpg",
-        image::ImageFormat::WebP => "webp",
-        _ => return Err("Photo must be a png, jpeg, or webp".to_string()),
-    };
-    let raster = raster_from_bytes(&bytes)
-        .map_err(|error| format!("Could not decode the photo: {error}"))?;
-    let profile = crate::color::embedded_profile(&bytes).map(Arc::from);
-    Ok(Blob {
-        name: name.to_string(),
-        ext: ext.to_string(),
-        width: raster.width.max(1),
-        height: raster.height.max(1),
-        bytes: Arc::from(bytes),
-        proxy: Arc::new(raster.proxy),
-        profile,
-        screen_cache: Arc::new(Mutex::new(None)),
-        source: None,
-    })
-}
-
-pub(super) fn placeholder_blob(ext: &str) -> Blob {
-    Blob {
-        name: String::new(),
-        ext: ext.to_string(),
-        width: 1,
-        height: 1,
-        bytes: Arc::from([]),
-        proxy: Arc::new(RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]))),
-        profile: None,
-        screen_cache: Arc::new(Mutex::new(None)),
-        source: None,
-    }
-}
-
-fn image_ext(path: &Path) -> String {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("webp") => "webp".to_string(),
-        Some("jpg" | "jpeg") => "jpg".to_string(),
-        _ => "png".to_string(),
-    }
-}
-
-pub(super) fn template_cover_file(template_id: u64, ext: &str) -> String {
-    format!("t{template_id}.{ext}")
-}
-
-fn cover_file(template: &Template) -> String {
-    template_cover_file(template.id, &template.cover.ext)
-}
-
-fn collect_scope_names(
-    names: &mut HashSet<String>,
-    scope: DiskScope,
-    disk: &HashMap<FrameId, PhotoDisk>,
-    cover: Option<&Blob>,
-) {
-    if let Some(cover) = cover {
-        names.insert(scope.cover_file(&cover.ext));
-    }
-    for (frame_id, meta) in disk {
-        names.insert(scope.photo_file(*frame_id, &meta.ext));
-    }
-}
-
-fn collect_scope_files(
-    files: &mut Vec<(String, Arc<[u8]>)>,
-    scope: DiskScope,
-    disk: &HashMap<FrameId, PhotoDisk>,
-    photos: &HashMap<FrameId, Blob>,
-    cover: Option<&Blob>,
-) {
-    if let Some(cover) = cover {
-        files.push((scope.cover_file(&cover.ext), Arc::clone(&cover.bytes)));
-    }
-    for (frame_id, blob) in photos {
-        let ext = disk
-            .get(frame_id)
-            .map_or(blob.ext.as_str(), |meta| meta.ext.as_str());
-        files.push((scope.photo_file(*frame_id, ext), Arc::clone(&blob.bytes)));
-    }
-}
-
-pub(super) fn referenced_image_names(library: &Library) -> HashSet<String> {
-    let mut names = HashSet::new();
-    for template in &library.templates {
-        names.insert(cover_file(template));
-    }
-    for carousel in &library.carousels {
-        collect_scope_names(
-            &mut names,
-            DiskScope::carousel(carousel.id),
-            &carousel.disk,
-            carousel.cover.as_ref(),
-        );
-        for item in &carousel.library_photos {
-            names.insert(DiskScope::carousel(carousel.id).library_file(item.id, &item.blob.ext));
-        }
-        for snapshot in &carousel.snapshots {
-            collect_scope_names(
-                &mut names,
-                DiskScope::snapshot(carousel.id, snapshot.id),
-                &snapshot.disk,
-                snapshot.cover.as_ref(),
-            );
-        }
-    }
-    names
-}
-
-fn image_files(library: &Library) -> Vec<(String, Arc<[u8]>)> {
-    let mut files = Vec::new();
-    for template in &library.templates {
-        files.push((cover_file(template), Arc::clone(&template.cover.bytes)));
-    }
-    for carousel in &library.carousels {
-        collect_scope_files(
-            &mut files,
-            DiskScope::carousel(carousel.id),
-            &carousel.disk,
-            &carousel.photos,
-            carousel.cover.as_ref(),
-        );
-        for item in &carousel.library_photos {
-            files.push((
-                DiskScope::carousel(carousel.id).library_file(item.id, &item.blob.ext),
-                Arc::clone(&item.blob.bytes),
-            ));
-        }
-        for snapshot in &carousel.snapshots {
-            collect_scope_files(
-                &mut files,
-                DiskScope::snapshot(carousel.id, snapshot.id),
-                &snapshot.disk,
-                &snapshot.photos,
-                snapshot.cover.as_ref(),
-            );
-        }
-    }
-    files
-}
-
-fn write_named_images(
-    root: &Path,
-    files: &[(String, Arc<[u8]>)],
-    keep: &HashSet<String>,
-) -> Result<(), String> {
-    let dir = root.join("images");
-    crate::disk::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    for (name, bytes) in files {
-        crate::disk::write(dir.join(name), bytes.as_ref()).map_err(|error| error.to_string())?;
-    }
-    if let Ok(entries) = crate::disk::list(&dir) {
-        for path in entries {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            if !keep.contains(&name) {
-                let _ = crate::disk::remove_file(&path);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn copy_file_if_present(from: &Path, to: &Path) {
-    if crate::disk::exists(from)
-        && let Ok(bytes) = crate::disk::read(from)
-    {
-        let _ = crate::disk::write(to, bytes);
-    }
-}
-
-fn copy_scope_files(
-    from: DiskScope,
-    to: DiskScope,
-    disk: &HashMap<FrameId, PhotoDisk>,
-    cover: Option<&Blob>,
-) {
-    let dir = library_directory().join("images");
-    for (frame_id, meta) in disk {
-        copy_file_if_present(
-            &dir.join(from.photo_file(*frame_id, &meta.ext)),
-            &dir.join(to.photo_file(*frame_id, &meta.ext)),
-        );
-    }
-    if let Some(cover) = cover {
-        copy_file_if_present(
-            &dir.join(from.cover_file(&cover.ext)),
-            &dir.join(to.cover_file(&cover.ext)),
-        );
     }
 }

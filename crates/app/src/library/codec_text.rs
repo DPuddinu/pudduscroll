@@ -95,6 +95,75 @@ pub(super) fn preset_token(preset: CropPreset) -> &'static str {
     }
 }
 
+pub(super) fn parse_f32(text: &str) -> Result<f32, String> {
+    let value = text
+        .parse::<f32>()
+        .map_err(|error| format!("expected a number, got {text}: {error}"))?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(format!("invalid number {text}"))
+    }
+}
+
+pub(super) fn parse_line_f32(token: &str, line: usize) -> Result<f32, String> {
+    parse_f32(token).map_err(|error| format!("line {line}: {error}"))
+}
+
+pub(super) fn next_f32(
+    parts: &mut std::str::SplitWhitespace<'_>,
+    line: usize,
+    label: &str,
+) -> Result<f32, String> {
+    let token = parts
+        .next()
+        .ok_or_else(|| format!("line {line}: {label}"))?;
+    parse_line_f32(token, line)
+}
+
+pub(super) fn next_opt_f32(
+    parts: &mut std::str::SplitWhitespace<'_>,
+    line: usize,
+    default: f32,
+) -> Result<f32, String> {
+    match parts.next() {
+        Some(token) => parse_line_f32(token, line),
+        None => Ok(default),
+    }
+}
+
+pub(super) fn next_opt_flag(
+    parts: &mut std::str::SplitWhitespace<'_>,
+    line: usize,
+) -> Result<bool, String> {
+    match parts.next() {
+        Some(token) => parse_flag(token, line),
+        None => Ok(false),
+    }
+}
+
+pub(super) fn parse_quoted(text: &str, line: usize) -> Result<String, String> {
+    let text = text.trim();
+    if !text.starts_with('"') {
+        return Err(format!("line {line}: expected a quoted name"));
+    }
+    let mut out = String::new();
+    let mut chars = text[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err(format!("line {line}: bad escape"));
+                };
+                out.push(next);
+            }
+            '"' => return Ok(out),
+            other => out.push(other),
+        }
+    }
+    Err(format!("line {line}: unterminated name"))
+}
+
 pub(super) fn preset_from(token: &str) -> Option<CropPreset> {
     Some(match token {
         "original" => CropPreset::Original,

@@ -741,8 +741,8 @@ pub(super) fn zoom_strip_pan(
     new_size: egui::Vec2,
     pointer_in_bounds: egui::Vec2,
 ) -> egui::Vec2 {
-    let fx = ((pointer_in_bounds.x - strip_pan.x) / size.x.max(1.0)).clamp(0.0, 1.0);
-    let fy = ((pointer_in_bounds.y - strip_pan.y) / size.y.max(1.0)).clamp(0.0, 1.0);
+    let fx = (pointer_in_bounds.x - strip_pan.x) / size.x.max(1.0);
+    let fy = (pointer_in_bounds.y - strip_pan.y) / size.y.max(1.0);
     pointer_in_bounds - egui::vec2(fx * new_size.x, fy * new_size.y)
 }
 
@@ -926,6 +926,25 @@ mod tests {
         assert!((before.y - after.y).abs() < 1.0e-4);
         let stale = (pointer - new_pan) / size;
         assert!((stale.x - before.x).abs() > 0.05);
+    }
+
+    #[test]
+    fn zoom_strip_pan_does_not_snap_edge_when_pointer_is_outside_strip() {
+        let bounds = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0));
+        let size = editor_strip_size(bounds, 0.7, 0.8, 5);
+        // Strip panned up above the cursor.
+        let pan = egui::vec2(100.0, -200.0);
+        let pointer = egui::vec2(250.0, 500.0);
+        for target_zoom in [0.6, 0.8] {
+            let new_size = editor_strip_size(bounds, target_zoom, 0.8, 5);
+            let new_pan = zoom_strip_pan(pan, size, new_size, pointer);
+            let before = (pointer - pan) / size;
+            let after = (pointer - new_pan) / new_size;
+            assert!((before.x - after.x).abs() < 1.0e-4);
+            assert!((before.y - after.y).abs() < 1.0e-4);
+            let strip_bottom = new_pan.y + new_size.y;
+            assert!(strip_bottom < pointer.y);
+        }
     }
 
     fn canvas(index: usize) -> egui::Rect {

@@ -428,7 +428,7 @@ impl PudduScrollApp {
         if !editor.contains(origin) || ctx.layer_id_at(origin).is_some_and(|hit| hit != layer) {
             return;
         }
-        self.library_panel_focus = false;
+        self.clear_library_selection();
         let gesture = self.gesture_at(rect, origin);
         if touch && gesture.as_ref().is_none_or(is_finger_view) {
             self.active_canvas = self.canvas_index_at(rect, origin).or_else(|| {
@@ -531,8 +531,6 @@ impl PudduScrollApp {
                 }
                 if let Some(icon) = self.cursor_at(rect, pos) {
                     ctx.set_cursor_icon(icon);
-                } else {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
         }
@@ -715,7 +713,6 @@ impl PudduScrollApp {
                     Some(egui::CursorIcon::Grabbing)
                 } else {
                     self.hover_cursor(response, rect)
-                        .or(Some(egui::CursorIcon::Grab))
                 }
             }
         };
@@ -771,7 +768,7 @@ impl PudduScrollApp {
         let (nx, ny) = screen_to_norm(rect, layout.canvas_count, pos);
         let id = layout.frame_at(nx, ny)?;
         if self.edit_frame || layout.frame(id).is_some_and(|frame| frame.photo.is_some()) {
-            Some(egui::CursorIcon::Grab)
+            None
         } else {
             Some(egui::CursorIcon::PointingHand)
         }

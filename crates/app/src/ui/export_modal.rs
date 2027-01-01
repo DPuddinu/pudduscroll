@@ -91,7 +91,7 @@ impl PudduScrollApp {
             });
         ctx.move_to_top(egui::LayerId::new(egui::Order::Debug, modal_id));
         if response.should_close() {
-            self.export_open = false;
+            self.close_export_modal();
         }
     }
 
@@ -146,7 +146,7 @@ impl PudduScrollApp {
     fn export_action_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("Cancel").clicked() {
-                self.export_open = false;
+                self.close_export_modal();
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -156,8 +156,8 @@ impl PudduScrollApp {
                 );
                 self.remember("export-go", confirm.rect);
                 if confirm.clicked() {
-                    self.export_open = false;
                     self.start_export();
+                    self.close_export_modal();
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -167,8 +167,8 @@ impl PudduScrollApp {
                     let choose = ui.button("Choose folder");
                     self.remember("export-choose", choose.rect);
                     if choose.clicked() {
-                        self.export_open = false;
                         self.start_export();
+                        self.close_export_modal();
                     }
                 }
                 let label = if saved { "Export" } else { "Choose folder" };
@@ -178,12 +178,12 @@ impl PudduScrollApp {
                 );
                 self.remember("export-go", confirm.rect);
                 if confirm.clicked() {
-                    self.export_open = false;
                     if saved {
                         self.export_saved_folder();
                     } else {
                         self.start_export();
                     }
+                    self.close_export_modal();
                 }
             }
         });

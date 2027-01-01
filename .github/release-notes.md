@@ -1,4 +1,4 @@
-PudduScroll 0.8.0 adds a Photo Library sidebar and drag-to-reorder layers.
+PudduScroll 0.8.1 cuts memory use when working with large photo carousels and exports.
 
 ## Downloads
 
@@ -28,8 +28,7 @@ Templates and carousels are saved on this machine:
 
 ## New
 
-- Open the Library sidebar to import photos for a carousel and drag them onto frames or canvases.
-- Resize or collapse the Library sidebar from its edge or the toolbar.
-- Drag rows in the Layers panel to change which frames sit in front.
-- Hold the middle mouse button and drag to pan around the strip.
-- Dragging a frame onto another canvas selects the canvas with the most overlap.
+- Large carousels use much less memory because photos stay on disk until needed.
+- Startup is faster because Library sidebar photos load only when you open a carousel.
+- Exporting processes one slide at a time to keep memory use low.
+- Clicking the canvas clears the current Library sidebar selection.
